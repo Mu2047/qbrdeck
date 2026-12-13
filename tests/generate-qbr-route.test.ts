@@ -67,8 +67,10 @@ describe('generate-qbr route — plan/period logic remains intact', () => {
     expect(routeSource).toMatch(/const \{ PLAN_LIMITS, shouldResetPeriod, isUnderLimit \} = await import\('@\/lib\/limits'\)/)
   })
 
+  // effectivePlanOf(null) is FREE; an ended or unpaid subscription is FREE too.
   it('still falls back to FREE when no Subscription plan is set', () => {
-    expect(routeSource).toMatch(/membership\.subscription\?\.plan \?\? 'FREE'/)
+    expect(routeSource).toMatch(/effectivePlanOf\(membership\.subscription\)/)
+    expect(routeSource).not.toMatch(/membership\.subscription\?\.plan/)
   })
 
   it('still resets qbrCount/exportCount/periodStart via shouldResetPeriod before computing qbrCount', () => {

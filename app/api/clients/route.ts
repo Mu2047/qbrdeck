@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf, SUBSCRIPTION_ACCESS_SELECT } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { lockWorkspaceRow } from '@/lib/workspace-lock'
 import { can } from '@/lib/permissions'
@@ -65,9 +66,9 @@ export async function POST(req: NextRequest) {
       // yet have a Subscription row at all, hence the FREE fallback below.
       const subscription = await tx.subscription.findUnique({
         where:  { workspaceId: membership.workspaceId },
-        select: { plan: true },
+        select: SUBSCRIPTION_ACCESS_SELECT,
       })
-      const limits = getLimits(subscription?.plan ?? 'FREE')
+      const limits = getLimits(effectivePlanOf(subscription))
 
       // Soft-deleted Clients do not consume active Client capacity.
       const clientCount = await tx.client.count({

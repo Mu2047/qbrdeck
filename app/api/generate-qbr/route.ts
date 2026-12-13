@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { computeHealthScore } from '@/lib/health-score'
@@ -145,7 +146,7 @@ export async function POST(req: NextRequest) {
     })
  
     const branding = resolveBranding({
-      plan:          membership.subscription?.plan ?? 'FREE',
+      plan:          effectivePlanOf(membership.subscription),
       workspaceName: workspace?.name ?? 'QBR Deck',
     })
  
@@ -196,7 +197,7 @@ export async function POST(req: NextRequest) {
       clientIndustryAtGeneration: client.industry ?? null,
       workspaceId:                membership.workspaceId,
       workspaceNameAtGeneration:  workspace?.name ?? null,
-      planAtGeneration:           membership.subscription?.plan ?? 'FREE',
+      planAtGeneration:           effectivePlanOf(membership.subscription),
       brandingModeAtGeneration:   branding.brandingMode,
       generatedByUserId:          membership.userId,
       generatedByUserEmail:       user?.email ?? null,

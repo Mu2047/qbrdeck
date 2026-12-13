@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { getLimits } from '@/lib/limits'
@@ -42,7 +43,7 @@ export async function GET() {
     // same definition the invite route enforces. Surfacing only the member
     // count here would tell an owner "3 / 5" while two pending invitations
     // already hold the remaining seats.
-    const plan = membership.subscription?.plan ?? 'FREE'
+    const plan = effectivePlanOf(membership.subscription)
     const pendingInviteCount = decoratedInvites.filter(i => !i.expired).length
 
     return NextResponse.json({

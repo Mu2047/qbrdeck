@@ -2,6 +2,7 @@ import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { createShareLink } from '@/lib/share-links'
@@ -86,7 +87,7 @@ export async function POST(req: NextRequest) {
     // Same source of truth already used by the generic send route and every
     // other branding-aware surface — never re-derive plan/branding logic here.
     const branding = resolveBranding({
-      plan:          membership.subscription?.plan ?? 'FREE',
+      plan:          effectivePlanOf(membership.subscription),
       workspaceName: workspace?.name ?? 'QBR Deck',
     })
 

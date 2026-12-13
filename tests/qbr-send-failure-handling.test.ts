@@ -550,7 +550,8 @@ describe('send route — source contract (no Clerk/Prisma request-mocking harnes
   })
 
   it('branding is resolved from the caller\'s own subscription plan, defaulting to FREE — same convention as every other branding call site', () => {
-    expect(routeSource).toMatch(/plan:\s*membership\.subscription\?\.plan \?\? 'FREE',/)
+    // effectivePlanOf(null) is FREE; an ended or unpaid subscription is FREE too.
+    expect(routeSource).toMatch(/plan:\s*effectivePlanOf\(membership\.subscription\),/)
   })
 
   it('still resolves the target QBR scoped by workspaceId and excludes soft-deleted rows — unchanged by the branding fix', () => {

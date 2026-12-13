@@ -104,10 +104,17 @@ export interface CheckoutGuardSubscription {
   stripeSubscriptionId: string | null
 }
 
+// A stored terminal Stripe status (canceled, incomplete_expired) is
+// authoritative: the subscription it describes has ended, so a stale non-FREE
+// plan left beside it must not block a new Checkout. Every other status —
+// active, trialing, past_due, unpaid, paused, a pending `incomplete`, or one
+// that is unknown or missing — keeps a non-FREE plan or a recorded
+// subscription blocked (fail safe: never a duplicate subscription).
 export function hasLivePaidSubscription(sub: CheckoutGuardSubscription | null | undefined): boolean {
   if (!sub) return false
+  if (TERMINAL_STRIPE_STATUSES.has(sub.stripeStatus ?? sub.status)) return false
   if (sub.plan !== 'FREE') return true
-  return !!sub.stripeSubscriptionId && !TERMINAL_STRIPE_STATUSES.has(sub.stripeStatus ?? sub.status)
+  return !!sub.stripeSubscriptionId
 }
 
 export const EXISTING_SUBSCRIPTION_MESSAGE =

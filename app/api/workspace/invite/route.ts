@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf, SUBSCRIPTION_ACCESS_SELECT } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { lockWorkspaceRow } from '@/lib/workspace-lock'
 import { can, canGrantRole } from '@/lib/permissions'
@@ -69,9 +70,9 @@ export async function POST(req: NextRequest) {
       // pre-transaction membership.subscription value.
       const subscription = await tx.subscription.findUnique({
         where: { workspaceId: membership.workspaceId },
-        select: { plan: true },
+        select: SUBSCRIPTION_ACCESS_SELECT,
       })
-      const plan = subscription?.plan ?? 'FREE'
+      const plan = effectivePlanOf(subscription)
       const limit = getLimits(plan).teamSeats
 
       // Already a member of this workspace? Matched case-insensitively so a

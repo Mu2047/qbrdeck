@@ -8,6 +8,7 @@ import { getReminderStatus } from '@/lib/reminder-utils'
 import { formatQbrDate, formatQbrQuarter } from '@/lib/qbr-display'
 import { getWorkspaceContext } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
+import { getEffectivePlan } from '@/lib/subscription-access'
 
 async function getReminders(workspaceId: string) {
   const clients = await prisma.client.findMany({
@@ -48,7 +49,14 @@ export default async function DashboardPage() {
   if (!ctx) redirect('/sign-in')
 
   const { workspaceId } = ctx
-  const plan = ctx.subscription?.plan ?? 'FREE'
+
+  // Display only: the canonical effective plan, so an ended or never-paid
+  // subscription is not shown as a current paid plan.
+  const accessSub = await prisma.subscription.findUnique({
+    where:  { workspaceId },
+    select: { plan: true, status: true, stripeStatus: true, pastDueAt: true, graceEndsAt: true, cancelAtPeriodEnd: true },
+  })
+  const plan = accessSub ? getEffectivePlan(accessSub) : 'FREE'
 
   // Same checks the clients and generate-qbr routes enforce, on the role in
   // the ACTIVE workspace: Admin+ manage clients, Member+ generate QBRs.
