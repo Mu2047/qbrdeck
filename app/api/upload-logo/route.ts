@@ -2,6 +2,7 @@ import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { put } from '@vercel/blob'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 
@@ -16,7 +17,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Only the workspace owner can update the logo' }, { status: 403 })
 
   // Plan gating: custom branding is a Growth/Agency feature
-  const plan = membership.subscription?.plan ?? 'FREE'
+  const plan = effectivePlanOf(membership.subscription)
   if (plan !== 'GROWTH' && plan !== 'AGENCY')
     return NextResponse.json(
       { error: 'Custom branding is available on Growth and Agency plans' },

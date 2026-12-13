@@ -19,6 +19,7 @@ import { resolveBranding, buildFooterText } from '@/lib/branding'
 import { resolveSlides, buildPlaceholderContext, sanitizeResolvedSlides } from '@/lib/placeholders'
 import { resolveHealthScore } from '@/lib/health-score'
 import { resolveSharedQbr } from '@/lib/share-links'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { SlideBody } from '@/components/qbr/SlideBody'
 
 export default async function PortalPage({ params }: { params: { token: string } }) {
@@ -29,7 +30,7 @@ export default async function PortalPage({ params }: { params: { token: string }
   if (!qbr || !qbr.slides) notFound()
 
   // ── Resolve branding — same logic as export routes ──────────────────────────
-  const plan      = qbr.client.workspace.subscription?.plan ?? 'FREE'
+  const plan      = effectivePlanOf(qbr.client.workspace.subscription)
   const workspace = qbr.client.workspace
 
   const branding = resolveBranding({

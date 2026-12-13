@@ -2,6 +2,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { getLimits, UPGRADE_MESSAGES } from '@/lib/limits'
 
@@ -61,7 +62,7 @@ export async function GET(req: NextRequest) {
     if (!membership) return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
 
     const workspaceId     = membership.workspaceId
-    const plan            = membership.subscription?.plan ?? 'FREE'
+    const plan            = effectivePlanOf(membership.subscription)
     const limits          = getLimits(plan)
     const isFullAnalytics = limits.analytics === 'full'
 

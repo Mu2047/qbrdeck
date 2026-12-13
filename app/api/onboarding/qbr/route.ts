@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { getWorkspaceMembership } from '@/lib/workspace'
 
 // Applies to the three free-text fields interpolated into the Anthropic
@@ -95,7 +96,7 @@ export async function POST(req: NextRequest) {
     // qbrsPerMonth check only — never the suspicious client-count check
     // that lives in app/api/generate-qbr/route.ts). ────────────────────────────
     const { getLimits, isUnderLimit, shouldResetPeriod } = await import('@/lib/limits')
-    const plan = membership.subscription?.plan ?? 'FREE'
+    const plan = effectivePlanOf(membership.subscription)
     const limits = getLimits(plan)
     const sub = membership.subscription
 

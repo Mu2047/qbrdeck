@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { sendQBREmail } from '@/lib/email'
 import { getWorkspaceMembership } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
@@ -42,7 +43,7 @@ export async function POST(req: NextRequest, { params }: { params: { qbrId: stri
     // Same source of truth already used by the authenticated view, PDF,
     // PPTX, and public portal — never re-derive plan/branding logic here.
     const branding = resolveBranding({
-      plan:          membership.subscription?.plan ?? 'FREE',
+      plan:          effectivePlanOf(membership.subscription),
       workspaceName: workspace?.name ?? 'QBR Deck',
     })
 

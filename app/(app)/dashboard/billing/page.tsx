@@ -5,6 +5,7 @@ import { formatPrice } from '@/lib/billing/format-price'
 import { PAID_PLANS, formatRegionalPrice } from '@/lib/billing/regional-prices'
 import { selectableRegions, resolvePageRegion, displayRegionForStoredPrice, regionSelectorLabel } from '@/lib/billing/checkout-region'
 import { hasLivePaidSubscription } from '@/lib/billing/checkout-request'
+import { getEffectivePlan } from '@/lib/subscription-access'
 import { currencyForStripePrice } from '@/lib/billing/portal-config'
 import type { BillingCurrency } from '@/lib/billing/currencies'
 import { REGIONS } from '@/lib/billing/regions'
@@ -25,9 +26,7 @@ export default async function BillingPage({
   const ctx = await getWorkspaceContext()
   if (!ctx) redirect('/sign-in')
 
-  const currentPlan = (ctx.subscription?.plan ?? 'FREE') as PlanKey
   const sub         = ctx.subscription
-  const limits      = PLAN_LIMITS[currentPlan]
 
   // Same Owner-only check the checkout and portal routes enforce, on the role
   // in the ACTIVE workspace. Everyone sees plan and usage; only an Owner gets
@@ -64,6 +63,16 @@ export default async function BillingPage({
     select: { plan: true, status: true, stripeStatus: true, stripeSubscriptionId: true },
   })
   const hasPaidSub         = hasLivePaidSubscription(guardSub)
+
+  // The plan shown is the canonical EFFECTIVE plan (lib/subscription-access):
+  // a stored plan whose subscription has ended or never got paid is shown as
+  // FREE, not as a current paid plan.
+  const accessSub = await prisma.subscription.findUnique({
+    where:  { workspaceId },
+    select: { plan: true, status: true, stripeStatus: true, pastDueAt: true, graceEndsAt: true, cancelAtPeriodEnd: true },
+  })
+  const currentPlan = (accessSub ? getEffectivePlan(accessSub) : 'FREE') as PlanKey
+  const limits      = PLAN_LIMITS[currentPlan]
   const showRegionSelector = canManageBilling && regions.length > 1 && !hasLivePaidSubscription(guardSub)
 
   // Without the selector the page is always GLOBAL/USD, whatever ?region= says.

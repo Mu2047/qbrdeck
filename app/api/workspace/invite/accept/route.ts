@@ -1,6 +1,7 @@
 import { auth } from '@clerk/nextjs/server'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf, SUBSCRIPTION_ACCESS_SELECT } from '@/lib/subscription-access'
 import { lockWorkspaceRow } from '@/lib/workspace-lock'
 import { countReservedSeats, fitsWithinSeatLimit, hashInviteToken, isModernInviteToken } from '@/lib/team-invites'
 import { setActiveWorkspaceCookie } from '@/lib/active-workspace'
@@ -80,9 +81,9 @@ export async function POST(req: NextRequest) {
 
       const subscription = await tx.subscription.findUnique({
         where: { workspaceId: fresh.workspaceId },
-        select: { plan: true },
+        select: SUBSCRIPTION_ACCESS_SELECT,
       })
-      const plan = subscription?.plan ?? 'FREE'
+      const plan = effectivePlanOf(subscription)
 
       // This invitation already holds one reserved seat, so pending -> active
       // is a net-zero capacity change. What must still hold is that the

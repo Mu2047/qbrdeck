@@ -85,7 +85,7 @@ describe('onboarding client route — replay check happens before limit/candidat
 
   it('tryReplay is defined and returns before the plan-limit check (getLimits/isUnderLimit) and before any $transaction is opened', () => {
     const tryReplayFnIdx = routeSource.indexOf('async function tryReplay(')
-    const getLimitsIdx = routeSource.indexOf("getLimits(subscription?.plan ?? 'FREE')")
+    const getLimitsIdx = routeSource.indexOf('getLimits(effectivePlanOf(subscription))')
     const firstTransactionIdx = routeSource.indexOf('prisma.$transaction(')
     expect(tryReplayFnIdx).toBeGreaterThan(-1)
     expect(getLimitsIdx).toBeGreaterThan(-1)
@@ -225,7 +225,7 @@ describe('onboarding client route — create mode: shared Workspace lock with no
   it('exact logical order: lock < Subscription read < getLimits < active count < isUnderLimit < create < onboarding claim', () => {
     const lockIdx    = txBody.indexOf('lockWorkspaceRow(tx, workspaceId)')
     const subIdx     = txBody.indexOf('tx.subscription.findUnique(')
-    const limitsIdx  = txBody.indexOf("getLimits(subscription?.plan ?? 'FREE')")
+    const limitsIdx  = txBody.indexOf('getLimits(effectivePlanOf(subscription))')
     const countIdx   = txBody.indexOf('tx.client.count(')
     const underIdx   = txBody.indexOf('isUnderLimit(clientCount, limits.clients)')
     const createIdx  = txBody.indexOf('tx.client.create(')
@@ -255,7 +255,8 @@ describe('onboarding client route — create mode: shared Workspace lock with no
 
   it('re-reads Subscription.plan fresh under the lock, falls back to FREE, and never upserts/creates a Subscription', () => {
     expect(txBody).toMatch(/tx\.subscription\.findUnique\(\{\s*where:\s*\{ workspaceId \},/)
-    expect(txBody).toMatch(/getLimits\(subscription\?\.plan \?\? 'FREE'\)/)
+    // effectivePlanOf(null) is FREE (lib/subscription-access).
+    expect(txBody).toMatch(/getLimits\(effectivePlanOf\(subscription\)\)/)
     expect(txBody).not.toMatch(/subscription\.(upsert|create)\(/)
   })
 

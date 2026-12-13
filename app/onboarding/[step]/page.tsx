@@ -14,6 +14,14 @@ import { ReviewQbrScreen } from '../_screens/review-qbr'
 import { ExportQbrScreen } from '../_screens/export-qbr'
 import { ShareQbrScreen } from '../_screens/share-qbr'
 import { CompleteScreen } from '../_screens/complete'
+import { effectivePlanOf, SUBSCRIPTION_ACCESS_SELECT } from '@/lib/subscription-access'
+
+// Branding and seat capacity follow the canonical effective plan, read for
+// this workspace only (ctx.subscription carries the stored plan alone).
+async function effectivePlanForWorkspace(workspaceId: string) {
+  const sub = await prisma.subscription.findUnique({ where: { workspaceId }, select: SUBSCRIPTION_ACCESS_SELECT })
+  return effectivePlanOf(sub)
+}
 
 // Authorization precedence is load-bearing — see P2 onboarding preflight.
 // Order must not change without re-deriving it:
@@ -126,7 +134,7 @@ export default async function OnboardingStepPage({ params }: { params: { step: s
     // this screen was the one place that skipped that step. anchoredQbr.slides
     // itself is never mutated; resolveSlides returns a new array. ───────────
     const branding = resolveBranding({
-      plan:          ctx.subscription?.plan ?? 'FREE',
+      plan:          await effectivePlanForWorkspace(ctx.workspaceId),
       workspaceName: ctx.workspace.name,
     })
 
@@ -218,7 +226,7 @@ export default async function OnboardingStepPage({ params }: { params: { step: s
   // endpoint uses (member count vs. plan seat limit), never from plan type
   // alone — see P2 onboarding PR 7 preflight, Correction 3.
   if (currentStep === 'COMPLETE') {
-    const plan = ctx.subscription?.plan ?? 'FREE'
+    const plan = await effectivePlanForWorkspace(ctx.workspaceId)
     const memberCount = await prisma.workspaceMember.count({
       where: { workspaceId: ctx.workspaceId },
     })

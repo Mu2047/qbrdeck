@@ -85,7 +85,7 @@ describe('POST /api/clients — exact logical order inside the transaction', () 
 
   it('reads the Subscription before computing limits via getLimits', () => {
     const subIdx  = txSource.indexOf('tx.subscription.findUnique(')
-    const limIdx  = txSource.indexOf('getLimits(subscription?.plan')
+    const limIdx  = txSource.indexOf('getLimits(effectivePlanOf(subscription))')
     expect(subIdx).toBeGreaterThan(-1)
     expect(limIdx).toBeGreaterThan(-1)
     expect(subIdx).toBeLessThan(limIdx)
@@ -131,8 +131,10 @@ describe('POST /api/clients — fresh Subscription read, FREE fallback, no upser
     expect(txSource).not.toMatch(/getLimits\(membership\.subscription/)
   })
 
+  // effectivePlanOf(null) is FREE (lib/subscription-access) and gates on the
+  // canonical effective plan, so an ended or unpaid subscription gets FREE limits.
   it('falls back to FREE when no Subscription row exists, without creating/upserting one', () => {
-    expect(txSource).toMatch(/getLimits\(subscription\?\.plan \?\? 'FREE'\)/)
+    expect(txSource).toMatch(/getLimits\(effectivePlanOf\(subscription\)\)/)
     expect(txSource).not.toMatch(/subscription\.(upsert|create)\(/)
   })
 })

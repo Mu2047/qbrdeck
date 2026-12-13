@@ -11,9 +11,27 @@ import type Stripe from 'stripe'
 // of a plan resolves to that one plan). An unknown or missing Price throws
 // BEFORE any Subscription write, so the event is marked FAILED, Stripe
 // retries, and the workspace keeps its current plan — it is never silently
-// downgraded to FREE. customer.subscription.deleted is the only FREE path.
+// downgraded to FREE. A paid workspace returns to FREE only when its CURRENT
+// subscription reaches a terminal status (deleted/canceled, incomplete_expired).
 function getPlanFromPriceId(priceId?: string): 'SOLO' | 'GROWTH' | 'AGENCY' {
   return resolvePlanFromStripePrice(priceId)
+}
+
+// Statuses whose Price sets the stored plan — unchanged from before: access
+// within them (grace, unpaid, paused) is decided by lib/subscription-access.
+const PLAN_BEARING_STATUSES = new Set<string>(['active', 'trialing', 'past_due', 'unpaid', 'paused'])
+// The first invoice has not been paid: the subscription is recorded (so a
+// duplicate Checkout stays blocked) but it grants no paid plan yet.
+const PRE_PAYMENT_STATUSES  = new Set<string>(['incomplete'])
+
+// The Price is resolved FIRST so an unknown Price still fails closed whatever
+// the status. An unknown status also throws (event FAILED, Stripe retries,
+// stored plan kept) rather than guessing an entitlement.
+function planForSubscription(sub: Stripe.Subscription, priceId?: string): 'FREE' | 'SOLO' | 'GROWTH' | 'AGENCY' {
+  const pricePlan = getPlanFromPriceId(priceId)
+  if (PLAN_BEARING_STATUSES.has(sub.status)) return pricePlan
+  if (PRE_PAYMENT_STATUSES.has(sub.status))  return 'FREE'
+  throw new Error(`Unrecognized Stripe subscription status "${sub.status}" for ${sub.id}`)
 }
 
 // Resolves which workspace a Stripe event belongs to. Tries the DB join
@@ -104,8 +122,14 @@ async function findNewestLiveSubscription(customerId: string, excludeId: string)
 // The single write path for a subscription that has authority over an
 // existing workspace row. Conditional on the stored id still being
 // `previousId`: a concurrent change makes the write miss, and it throws so
-// Stripe retries against fresh state. Usage resets only when ownership
-// actually changes.
+// Stripe retries against fresh state.
+//
+// Usage resets only when a PAID entitlement starts: a new owning subscription
+// that grants a paid plan, or the owning subscription's first payment turning
+// its FREE (incomplete) record paid. Starting, abandoning or expiring an
+// unpaid Checkout never resets usage; a duplicate event, a renewal or a
+// Portal plan change on the same subscription never does either (renewals
+// reset through invoice.paid's billing-period check, unchanged).
 async function applySubscriptionState(
   workspaceId: string,
   sub: Stripe.Subscription,
@@ -113,10 +137,11 @@ async function applySubscriptionState(
 ): Promise<void> {
   const customerId       = sub.customer as string
   const priceId          = sub.items.data[0]?.price.id
-  const plan             = getPlanFromPriceId(priceId)
+  const plan             = planForSubscription(sub, priceId)
   const isRecovered      = LIVE_STATUSES.has(sub.status)
   const ownershipChanged = sub.id !== previousId
   const period           = getSubscriptionPeriod(sub, priceId)
+  const paidStarts       = plan !== 'FREE' && (ownershipChanged || (await loadStoredPlan(workspaceId)) === 'FREE')
 
   const result = await prisma.subscription.updateMany({
     where: { workspaceId, stripeSubscriptionId: previousId },
@@ -132,10 +157,15 @@ async function applySubscriptionState(
       currentPeriodEnd:         period.end,
       cancelAtPeriodEnd:        sub.cancel_at_period_end,
       ...(isRecovered ? { pastDueAt: null, graceEndsAt: null } : {}),
-      ...(ownershipChanged ? { qbrCount: 0, exportCount: 0, periodStart: period.start } : {}),
+      ...(paidStarts ? { qbrCount: 0, exportCount: 0, periodStart: period.start } : {}),
     },
   })
   assertWritten(result.count, workspaceId, previousId)
+}
+
+async function loadStoredPlan(workspaceId: string): Promise<string | null> {
+  const row = await prisma.subscription.findUnique({ where: { workspaceId }, select: { plan: true } })
+  return row?.plan ?? null
 }
 
 function assertWritten(count: number, workspaceId: string, expectedId: string | null): void {
@@ -247,14 +277,26 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
       logIgnored('checkout.session.completed', sub.id, storedId, authority.reason)
       return
     }
+    // decideAuthority approves a terminal subscription only when it IS the
+    // stored one: it has ended, so it takes the deletion path.
+    if (TERMINAL_STATUSES.has(sub.status) && storedId === sub.id) {
+      await handleSubscriptionDeleted(sub)
+      return
+    }
     await applySubscriptionState(workspaceId, sub, storedId)
+    return
+  }
+
+  // No row yet and the subscription already ended: nothing to record.
+  if (TERMINAL_STATUSES.has(sub.status)) {
+    logIgnored('checkout.session.completed', sub.id, null, 'terminal')
     return
   }
 
   // No row yet: first subscription for this workspace. create (not upsert) so
   // a concurrent first write fails and is retried instead of overwritten.
   const priceId = sub.items.data[0]?.price.id
-  const plan    = getPlanFromPriceId(priceId)
+  const plan    = planForSubscription(sub, priceId)
   const period  = getSubscriptionPeriod(sub, priceId)
 
   const subscriptionData = {
@@ -297,9 +339,21 @@ async function handleSubscriptionUpdated(eventSub: Stripe.Subscription): Promise
     return
   }
 
+  // decideAuthority approves a terminal subscription only when it IS the
+  // stored one, so a delayed terminal event for an older subscription never
+  // gets here. incomplete_expired never produces a deleted event, so this is
+  // where an unpaid first subscription ends — through the deletion path.
+  if (TERMINAL_STATUSES.has(sub.status) && storedId === sub.id) {
+    await handleSubscriptionDeleted(sub)
+    return
+  }
+
   await applySubscriptionState(workspaceId, sub, storedId)
 }
 
+// The only path that ends a subscription: customer.subscription.deleted, and
+// a terminal status (canceled, incomplete_expired) reported for the CURRENT
+// subscription by customer.subscription.updated or checkout.session.completed.
 async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void> {
   const customerId = sub.customer as string
 
@@ -325,6 +379,9 @@ async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void
     return
   }
 
+  // Recorded as Stripe reports it; a deleted subscription is `canceled`.
+  const terminalStatus = sub.status === 'incomplete_expired' ? 'incomplete_expired' : 'canceled'
+
   // stripePriceId is deliberately NOT cleared: the last recognized Price is
   // kept as billing history so the Customer Portal can still route a former
   // subscriber to their currency's configuration (lib/billing/portal-config.ts).
@@ -334,8 +391,8 @@ async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void
     where: { workspaceId, stripeSubscriptionId: sub.id },
     data: {
       plan:                 'FREE',
-      status:               'canceled',
-      stripeStatus:         'canceled',
+      status:               terminalStatus,
+      stripeStatus:         terminalStatus,
       stripeSubscriptionId: null,
       cancelAtPeriodEnd:    false,
       pastDueAt:            null,

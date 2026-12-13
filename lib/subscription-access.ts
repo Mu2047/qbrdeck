@@ -87,6 +87,24 @@ export function getEffectivePlan(sub: SubscriptionAccess): Plan {
 }
 
 /**
+ * getEffectivePlan for a possibly-missing Subscription row (no row → FREE).
+ * Every plan-limit and feature gate uses this, never the stored `plan` alone.
+ */
+export function effectivePlanOf(sub: SubscriptionAccess | null | undefined): Plan {
+  return sub ? getEffectivePlan(sub) : 'FREE'
+}
+
+/** The Subscription columns getEffectivePlan needs, for narrow Prisma selects. */
+export const SUBSCRIPTION_ACCESS_SELECT = {
+  plan:              true,
+  status:            true,
+  stripeStatus:      true,
+  pastDueAt:         true,
+  graceEndsAt:       true,
+  cancelAtPeriodEnd: true,
+} as const
+
+/**
  * Returns true if a payment warning banner should be shown to the user.
  * Shown during grace period and immediately after grace expires.
  */

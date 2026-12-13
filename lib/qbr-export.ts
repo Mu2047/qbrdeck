@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/prisma'
+import { effectivePlanOf } from '@/lib/subscription-access'
 import { generatePDF } from '@/lib/export-pdf'
 import { generatePPTX } from '@/lib/export-pptx'
 import { resolveBranding, buildFooterText } from '@/lib/branding'
@@ -40,7 +41,7 @@ export async function performQbrExport(
   if (!qbr.slides) throw new ExportNoSlidesError()
 
   // ── Export limit enforcement ──────────────────────────────────────────────
-  const plan = (membership.subscription?.plan ?? 'FREE') as string
+  const plan = effectivePlanOf(membership.subscription) as string
   const limits = getLimits(plan)
   let sub = membership.subscription
 
