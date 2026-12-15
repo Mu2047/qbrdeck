@@ -473,7 +473,7 @@ async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
 
   const existing = await prisma.subscription.findUnique({
     where:  { workspaceId },
-    select: { periodStart: true, stripeCurrentPeriodStart: true, stripeSubscriptionId: true },
+    select: { plan: true, periodStart: true, stripeSubscriptionId: true },
   })
 
   // Invoices never make a subscription current; one for an obsolete
@@ -487,9 +487,14 @@ async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
   assertSubscriptionCustomer(sub, customerId, 'invoice.paid')
   const period = getSubscriptionPeriod(sub, sub.items.data[0]?.price.id)
 
+  // Compared with periodStart (when the usage counters last started), never
+  // with stripeCurrentPeriodStart: at a renewal Stripe sends
+  // customer.subscription.updated about an hour before invoice.paid, so the
+  // stored Stripe period is already the new one and the reset would be missed.
+  // A same-period invoice (Portal upgrade, retry) never resets. A first
+  // payment (stored plan still FREE) is reset by applySubscriptionState.
   const newPeriodStart = period.start
-  const oldPeriodStart = existing.stripeCurrentPeriodStart ?? existing.periodStart
-  const periodChanged  = !oldPeriodStart || newPeriodStart.getTime() !== oldPeriodStart.getTime()
+  const periodChanged  = existing.plan !== 'FREE' && newPeriodStart.getTime() > existing.periodStart.getTime()
 
   const result = await prisma.subscription.updateMany({
     where: { workspaceId, stripeSubscriptionId: subscriptionId },

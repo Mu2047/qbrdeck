@@ -87,10 +87,12 @@ export async function POST(req: NextRequest) {
         where: { workspaceId: membership.workspaceId },
       })
 
-      const plan   = (freshSub?.plan ?? 'FREE') as keyof typeof PLAN_LIMITS
+      const plan   = effectivePlanOf(freshSub)
       const limits = PLAN_LIMITS[plan]
 
-      const periodNeedsReset = !!freshSub && shouldResetPeriod(new Date(freshSub.periodStart))
+      // Calendar-month reset is for FREE only; paid usage resets at Stripe
+      // renewal (invoice.paid in app/api/webhooks/stripe/route.ts).
+      const periodNeedsReset = plan === 'FREE' && !!freshSub && shouldResetPeriod(new Date(freshSub.periodStart))
       const periodStart      = periodNeedsReset ? new Date() : (freshSub?.periodStart ?? new Date())
       const qbrCount         = periodNeedsReset ? 0 : (freshSub?.qbrCount ?? 0)
 

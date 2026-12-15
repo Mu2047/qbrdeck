@@ -101,7 +101,8 @@ export async function POST(req: NextRequest) {
     const sub = membership.subscription
 
     let effectiveQbrCount = sub?.qbrCount ?? 0
-    if (sub && shouldResetPeriod(new Date(sub.periodStart))) {
+    // Calendar-month reset is for FREE only; paid usage resets at Stripe renewal.
+    if (sub && plan === 'FREE' && shouldResetPeriod(new Date(sub.periodStart))) {
       await prisma.subscription.update({
         where: { workspaceId },
         data: { qbrCount: 0, exportCount: 0, periodStart: new Date() },
