@@ -20,16 +20,22 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@clerk/nextjs/server', () => ({ auth: mocks.auth }))
 vi.mock('@/lib/workspace', () => ({ getWorkspaceMembership: mocks.getWorkspaceMembership }))
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
-    user:         { findUnique: mocks.userFindUnique },
-    subscription: { findUnique: mocks.subscriptionFindUnique },
-  },
-}))
+vi.mock('@/lib/prisma', () => {
+  const subscription = { findUnique: mocks.subscriptionFindUnique, createMany: async () => ({ count: 0 }) }
+  return {
+    prisma: {
+      user: { findUnique: mocks.userFindUnique },
+      subscription,
+      // Checkout runs under the Workspace row lock (no open sessions, no Stripe subscriptions here).
+      $transaction: async (fn: (tx: any) => unknown) => fn({ $queryRaw: async () => [], subscription }),
+    },
+  }
+})
 vi.mock('@/lib/stripe', () => ({
   stripe: {
-    checkout: { sessions: { create: mocks.sessionsCreate } },
-    prices:   { retrieve: mocks.pricesRetrieve },
+    checkout:      { sessions: { create: mocks.sessionsCreate, list: async () => ({ data: [], has_more: false }) } },
+    subscriptions: { list: async () => ({ data: [], has_more: false }) },
+    prices:        { retrieve: mocks.pricesRetrieve },
   },
   createOrRetrieveCustomer: mocks.createOrRetrieveCustomer,
 }))

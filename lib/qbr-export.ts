@@ -45,7 +45,8 @@ export async function performQbrExport(
   const limits = getLimits(plan)
   let sub = membership.subscription
 
-  if (sub && shouldResetPeriod(new Date(sub.periodStart))) {
+  // Calendar-month reset is for FREE only; paid usage resets at Stripe renewal.
+  if (sub && plan === 'FREE' && shouldResetPeriod(new Date(sub.periodStart))) {
     await prisma.subscription.update({
       where: { workspaceId: membership.workspaceId },
       data: { qbrCount: 0, exportCount: 0, exportedQbrIds: '[]', periodStart: new Date() },

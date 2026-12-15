@@ -1,6 +1,6 @@
 import { auth } from '@clerk/nextjs/server'
 import { redirect } from 'next/navigation'
-import { PLAN_LIMITS, PLAN_NAMES, formatLimit, type PlanKey } from '@/lib/limits'
+import { PLAN_LIMITS, PLAN_NAMES, formatLimit, shouldResetPeriod, type PlanKey } from '@/lib/limits'
 import { formatPrice } from '@/lib/billing/format-price'
 import { PAID_PLANS, formatRegionalPrice } from '@/lib/billing/regional-prices'
 import { selectableRegions, resolvePageRegion, displayRegionForStoredPrice, regionSelectorLabel } from '@/lib/billing/checkout-region'
@@ -37,8 +37,6 @@ export default async function BillingPage({
   const workspaceId  = ctx.workspaceId
   const clientCount  = await prisma.client.count({ where: { workspaceId } })
   const memberCount  = await prisma.workspaceMember.count({ where: { workspaceId } })
-  const qbrUsed      = sub?.qbrCount    ?? 0
-  const exportUsed   = sub?.exportCount ?? 0
 
   // Seats are reserved by active members AND still-valid pending invitations —
   // the same definition the invite route enforces. Counting members alone
@@ -73,6 +71,12 @@ export default async function BillingPage({
   })
   const currentPlan = (accessSub ? getEffectivePlan(accessSub) : 'FREE') as PlanKey
   const limits      = PLAN_LIMITS[currentPlan]
+
+  // FREE counters read as 0 once a new calendar month starts (see
+  // app/api/subscription/route.ts); paid ones reset at Stripe renewal.
+  const freeResetDue = !!sub && currentPlan === 'FREE' && shouldResetPeriod(new Date(sub.periodStart))
+  const qbrUsed      = freeResetDue ? 0 : (sub?.qbrCount    ?? 0)
+  const exportUsed   = freeResetDue ? 0 : (sub?.exportCount ?? 0)
   const showRegionSelector = canManageBilling && regions.length > 1 && !hasLivePaidSubscription(guardSub)
 
   // Without the selector the page is always GLOBAL/USD, whatever ?region= says.

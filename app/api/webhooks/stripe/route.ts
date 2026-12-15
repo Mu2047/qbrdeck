@@ -5,6 +5,8 @@ import { PAYMENT_GRACE_PERIOD_DAYS } from '@/lib/subscription-access'
 import { getSubscriptionPeriod } from '@/lib/stripe-subscription-period'
 import { resolvePlanFromStripePrice } from '@/lib/billing/regional-prices'
 import { resolveInvoiceSubscription } from '@/lib/stripe-invoice-subscription'
+import { expireOtherOpenCheckoutSessions } from '@/lib/billing/checkout-sessions'
+import { reportDuplicateSubscription } from '@/lib/billing/duplicate-subscription'
 import type Stripe from 'stripe'
 
 // Plan comes ONLY from an approved Stripe Price mapping (any region/currency
@@ -54,7 +56,9 @@ async function resolveWorkspaceId(customerId: string): Promise<string | null> {
 // Webhooks arrive late, retried and out of order. The workspace's stored
 // stripeSubscriptionId is the current owner; an event for any other
 // subscription may only replace it when Stripe's CURRENT state proves the
-// incoming subscription is live and strictly newer. Anything uncertain fails
+// incoming subscription is live and strictly newer AND the stored one no
+// longer bills (a still-billing one makes the incoming a reported duplicate,
+// see decideAuthority). Anything uncertain fails
 // closed: either a no-op (stored state kept) or a thrown error (event FAILED,
 // Stripe retries) — never a downgrade or an overwrite.
 
@@ -82,11 +86,18 @@ async function retrieveSubscriptionOrNull(id: string): Promise<Stripe.Subscripti
 
 type Authority =
   | { apply: true }
-  | { apply: false; reason: 'terminal' | 'not-live' | 'older' | 'tie' }
+  | { apply: false; reason: 'terminal' | 'not-live' | 'older' | 'tie' | 'duplicate' }
 
 // `incoming` must be Stripe's current copy, never a raw webhook payload.
 // Stripe `created` has 1-second resolution: only STRICTLY newer replaces the
 // stored subscription; an equal timestamp keeps what is stored.
+//
+// A stored subscription that still bills — any plan-bearing status — keeps
+// authority: a second live subscription is a DUPLICATE (a stale Checkout
+// Session paid later, for example), never a replacement, however new it is.
+// Plan changes go through the Portal on the SAME subscription and never reach
+// this branch. Only an ended (terminal), missing or never-paid (`incomplete`)
+// stored subscription can be replaced.
 async function decideAuthority(storedId: string | null, incoming: Stripe.Subscription): Promise<Authority> {
   if (incoming.id === storedId)               return { apply: true }
   if (TERMINAL_STATUSES.has(incoming.status)) return { apply: false, reason: 'terminal' }
@@ -95,6 +106,7 @@ async function decideAuthority(storedId: string | null, incoming: Stripe.Subscri
 
   const stored = await retrieveSubscriptionOrNull(storedId)
   if (!stored || TERMINAL_STATUSES.has(stored.status)) return { apply: true }
+  if (PLAN_BEARING_STATUSES.has(stored.status))        return { apply: false, reason: 'duplicate' }
   if (incoming.created > stored.created)               return { apply: true }
   return { apply: false, reason: incoming.created === stored.created ? 'tie' : 'older' }
 }
@@ -234,7 +246,7 @@ async function handleEvent(event: Stripe.Event): Promise<void> {
       break
     case 'customer.subscription.created':
     case 'customer.subscription.updated':
-      await handleSubscriptionUpdated(event.data.object as Stripe.Subscription)
+      await handleSubscriptionUpdated(event.data.object as Stripe.Subscription, event.type)
       break
     case 'customer.subscription.deleted':
       await handleSubscriptionDeleted(event.data.object as Stripe.Subscription)
@@ -275,6 +287,11 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
     const authority = await decideAuthority(storedId, sub)
     if (!authority.apply) {
       logIgnored('checkout.session.completed', sub.id, storedId, authority.reason)
+      if (authority.reason === 'duplicate' && storedId) {
+        // Expiry first: reporting throws (event retried) if the alert can't be sent.
+        await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
+        await reportDuplicateSubscription(workspaceId, storedId, sub, 'checkout.session.completed')
+      }
       return
     }
     // decideAuthority approves a terminal subscription only when it IS the
@@ -284,6 +301,8 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
       return
     }
     await applySubscriptionState(workspaceId, sub, storedId)
+    // The workspace is subscribed now: no other session of it may stay payable.
+    await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
     return
   }
 
@@ -320,9 +339,13 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
   await prisma.subscription.create({
     data: { workspaceId, ...subscriptionData, exportedQbrIds: '[]' },
   })
+  await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
 }
 
-async function handleSubscriptionUpdated(eventSub: Stripe.Subscription): Promise<void> {
+async function handleSubscriptionUpdated(
+  eventSub: Stripe.Subscription,
+  eventType = 'customer.subscription.updated',
+): Promise<void> {
   // The payload may be stale or out of order; Stripe's current state wins.
   const sub        = await stripe.subscriptions.retrieve(eventSub.id)
   const customerId = sub.customer as string
@@ -335,7 +358,10 @@ async function handleSubscriptionUpdated(eventSub: Stripe.Subscription): Promise
   const { storedId } = await loadStored(workspaceId)
   const authority = await decideAuthority(storedId, sub)
   if (!authority.apply) {
-    logIgnored('customer.subscription.updated', sub.id, storedId, authority.reason)
+    logIgnored(eventType, sub.id, storedId, authority.reason)
+    if (authority.reason === 'duplicate' && storedId) {
+      await reportDuplicateSubscription(workspaceId, storedId, sub, eventType)
+    }
     return
   }
 
@@ -447,7 +473,7 @@ async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
 
   const existing = await prisma.subscription.findUnique({
     where:  { workspaceId },
-    select: { periodStart: true, stripeCurrentPeriodStart: true, stripeSubscriptionId: true },
+    select: { plan: true, periodStart: true, stripeSubscriptionId: true },
   })
 
   // Invoices never make a subscription current; one for an obsolete
@@ -461,9 +487,14 @@ async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
   assertSubscriptionCustomer(sub, customerId, 'invoice.paid')
   const period = getSubscriptionPeriod(sub, sub.items.data[0]?.price.id)
 
+  // Compared with periodStart (when the usage counters last started), never
+  // with stripeCurrentPeriodStart: at a renewal Stripe sends
+  // customer.subscription.updated about an hour before invoice.paid, so the
+  // stored Stripe period is already the new one and the reset would be missed.
+  // A same-period invoice (Portal upgrade, retry) never resets. A first
+  // payment (stored plan still FREE) is reset by applySubscriptionState.
   const newPeriodStart = period.start
-  const oldPeriodStart = existing.stripeCurrentPeriodStart ?? existing.periodStart
-  const periodChanged  = !oldPeriodStart || newPeriodStart.getTime() !== oldPeriodStart.getTime()
+  const periodChanged  = existing.plan !== 'FREE' && newPeriodStart.getTime() > existing.periodStart.getTime()
 
   const result = await prisma.subscription.updateMany({
     where: { workspaceId, stripeSubscriptionId: subscriptionId },

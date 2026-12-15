@@ -45,7 +45,7 @@ vi.mock('@/lib/stripe', () => ({
     customers:     { retrieve: mocks.customersRetrieve },
     billingPortal: { sessions: { create: mocks.portalSessionsCreate } },
     prices:        { retrieve: mocks.pricesRetrieve },
-    checkout:      { sessions: { create: mocks.checkoutSessionsCreate } },
+    checkout:      { sessions: { create: mocks.checkoutSessionsCreate, list: async () => ({ data: [], has_more: false }) } },
   },
   createOrRetrieveCustomer: mocks.createOrRetrieveCustomer,
 }))
@@ -54,8 +54,7 @@ vi.mock('@/lib/prisma', () => {
     if (where.workspaceId) return mocks.rows.get(where.workspaceId) ?? null
     return Array.from(mocks.rows.values()).find(row => row.stripeCustomerId === where.stripeCustomerId) ?? null
   }
-  return {
-    prisma: {
+  const prisma: any = {
       user: {
         findUnique: vi.fn(async () => ({ id: 'u_owner', email: 'owner@example.com', name: 'Owner' })),
       },
@@ -90,9 +89,17 @@ vi.mock('@/lib/prisma', () => {
           mocks.rows.set(data.workspaceId, { ...data })
           return data
         }),
+        // Checkout's FREE placeholder: INSERT … ON CONFLICT DO NOTHING.
+        createMany: vi.fn(async ({ data }: any) => {
+          let count = 0
+          for (const d of data) if (!mocks.rows.has(d.workspaceId)) { mocks.rows.set(d.workspaceId, { ...d }); count++ }
+          return { count }
+        }),
       },
-    },
   }
+  // Checkout runs under the Workspace row lock; the tx client is the same store.
+  prisma.$transaction = async (fn: (tx: any) => unknown) => fn({ ...prisma, $queryRaw: async () => [] })
+  return { prisma }
 })
 
 import { POST as webhook } from '@/app/api/webhooks/stripe/route'
@@ -254,7 +261,8 @@ describe('subscription authority across webhook arrival order (lifecycle)', () =
   const live = (id: string, priceId: string, created: number) =>
     ({ ...stripeSubscription(priceId, 'active'), id, created })
 
-  it('old active → new active → delayed old updated: the new subscription stays current', async () => {
+  it('old active → second live checkout → delayed old updated: the ORIGINAL stays current; the second is a reported duplicate', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     const stripeState = new Map<string, any>([
       ['sub_old', live('sub_old', 'price_usd_growth', 1000)],
       ['sub_new', live('sub_new', 'price_usd_agency', 2000)],
@@ -267,14 +275,17 @@ describe('subscription authority across webhook arrival order (lifecycle)', () =
     await deliver('checkout.session.completed', { customer: 'cus_paid', subscription: 'sub_old', metadata: { workspaceId: WS } }, 'evt_co_old')
     expect(row()).toMatchObject({ stripeSubscriptionId: 'sub_old', plan: 'GROWTH' })
 
+    // sub_new is a second live subscription (a stale Checkout paid later):
+    // never adopted while sub_old still bills, but reported for recovery.
     await deliver('checkout.session.completed', { customer: 'cus_paid', subscription: 'sub_new', metadata: { workspaceId: WS } }, 'evt_co_new')
-    expect(row()).toMatchObject({ stripeSubscriptionId: 'sub_new', plan: 'AGENCY' })
+    expect(row()).toMatchObject({ stripeSubscriptionId: 'sub_old', plan: 'GROWTH' })
+    expect(errors.mock.calls.some(([msg]) => /DUPLICATE_SUBSCRIPTION/.test(String(msg)) && /sub_new/.test(String(msg)))).toBe(true)
 
     // sub_old is STILL active in Stripe when its delayed update arrives.
     await deliver('customer.subscription.updated', stripeState.get('sub_old'), 'evt_old_updated_late')
-    expect(row()).toMatchObject({ stripeSubscriptionId: 'sub_new', plan: 'AGENCY', stripePriceId: 'price_usd_agency' })
+    expect(row()).toMatchObject({ stripeSubscriptionId: 'sub_old', plan: 'GROWTH', stripePriceId: 'price_usd_growth' })
     expect(hasLivePaidSubscription(row())).toBe(true)
-    expect(getEffectivePlan(row())).toBe('AGENCY')
+    expect(getEffectivePlan(row())).toBe('GROWTH')
   })
 
   it('current deleted while a newer live one exists: moves straight to it; its later checkout does not reset usage again', async () => {
@@ -378,6 +389,8 @@ describe('X. Preview XOF lifecycle: checkout → webhook → portal leaves USD a
         return 'cus_xof'
       })
       mocks.checkoutSessionsCreate.mockResolvedValue({ url: 'https://checkout.example/xof' })
+      // The new XOF customer has no Stripe subscriptions yet.
+      mocks.subscriptionsList.mockResolvedValue({ data: [], has_more: false })
       const url = `${APP_URL}/api/billing/checkout`
       const res = await checkout({
         json: async () => ({ plan: 'GROWTH', region: 'XOF_ZONE', currency: 'XOF' }),

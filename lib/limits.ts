@@ -74,7 +74,9 @@ export function isUnderLimit(used: number, limit: number | null): boolean {
   return used < limit
 }
 
-// Returns true if a new billing month has started since periodStart
+// Returns true if a new CALENDAR month has started since periodStart. Only FREE
+// usage resets this way: callers must check the effective plan is FREE first.
+// Paid usage resets once per Stripe billing period, in the webhook.
 export function shouldResetPeriod(periodStart: Date): boolean {
   const now = new Date()
   return (
