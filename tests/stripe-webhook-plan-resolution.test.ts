@@ -493,20 +493,18 @@ describe('stale / out-of-order subscription events — subscription authority', 
     expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/stale write/)
   })
 
-  it('L. strictly newer live subscription → adopted with usage reset exactly once', async () => {
+  it('L. a strictly newer live subscription does NOT replace a live stored one: duplicate, no write, usage kept', async () => {
     stored = storedRow({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH', qbrCount: 4, exportCount: 2 })
     stripeState.set(SUB_NEW,      subscription('price_live_growth', 'active', { id: SUB_NEW, created: 2000 }))
     stripeState.set('sub_newer', subscription('price_live_agency', 'active', { id: 'sub_newer', created: 3000 }))
 
-    await deliver({ id: 'evt_newer_1', type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
-    expect(writes()[0].data).toMatchObject({ plan: 'AGENCY', stripeSubscriptionId: 'sub_newer', qbrCount: 0, exportCount: 0 })
-
-    stored = { ...stored!, qbrCount: 1 }
-    await deliver({ id: 'evt_newer_2', type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
-    expect(writes()).toHaveLength(2)
-    expect(writes()[1].data).not.toHaveProperty('qbrCount')
-    expect(writes()[1].data).not.toHaveProperty('exportCount')
-    expect(stored).toMatchObject({ stripeSubscriptionId: 'sub_newer', qbrCount: 1 })
+    for (const id of ['evt_newer_1', 'evt_newer_2']) {
+      const res = await deliver({ id, type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
+      expect(res.status).toBe(200)
+      expect(lastEventStatus()).toBe('PROCESSED')
+    }
+    expectNoSubscriptionWrite()
+    expect(stored).toMatchObject({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH', qbrCount: 4, exportCount: 2 })
   })
 
   it('M. retried checkout for the already-current subscription → no usage reset', async () => {

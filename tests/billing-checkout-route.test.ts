@@ -12,21 +12,34 @@ const mocks = vi.hoisted(() => ({
   subscriptionFindUnique:   vi.fn(),
   createOrRetrieveCustomer: vi.fn(),
   sessionsCreate:           vi.fn(),
+  sessionsList:             vi.fn(),
+  sessionsExpire:           vi.fn(),
+  sessionsRetrieve:         vi.fn(),
+  subscriptionsList:        vi.fn(),
   pricesRetrieve:           vi.fn(),
+  subscriptionCreateMany:   vi.fn(),
+  lockQuery:                vi.fn(),
 }))
 
 vi.mock('@clerk/nextjs/server', () => ({ auth: mocks.auth }))
 vi.mock('@/lib/workspace', () => ({ getWorkspaceMembership: mocks.getWorkspaceMembership }))
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
-    user:         { findUnique: mocks.userFindUnique },
-    subscription: { findUnique: mocks.subscriptionFindUnique },
-  },
-}))
+vi.mock('@/lib/prisma', () => {
+  const subscription = { findUnique: mocks.subscriptionFindUnique, createMany: mocks.subscriptionCreateMany }
+  return {
+    prisma: {
+      user: { findUnique: mocks.userFindUnique },
+      subscription,
+      // The interactive transaction runs its callback with a tx client whose
+      // $queryRaw is the Workspace row lock (lib/workspace-lock.ts).
+      $transaction: async (fn: (tx: any) => unknown) => fn({ $queryRaw: mocks.lockQuery, subscription }),
+    },
+  }
+})
 vi.mock('@/lib/stripe', () => ({
   stripe: {
-    checkout: { sessions: { create: mocks.sessionsCreate } },
-    prices:   { retrieve: mocks.pricesRetrieve },
+    checkout:      { sessions: { create: mocks.sessionsCreate, list: mocks.sessionsList, expire: mocks.sessionsExpire, retrieve: mocks.sessionsRetrieve } },
+    subscriptions: { list: mocks.subscriptionsList },
+    prices:        { retrieve: mocks.pricesRetrieve },
   },
   createOrRetrieveCustomer: mocks.createOrRetrieveCustomer,
 }))
@@ -82,6 +95,10 @@ beforeEach(() => {
   mocks.subscriptionFindUnique.mockResolvedValue(FREE_SUB)
   mocks.createOrRetrieveCustomer.mockResolvedValue('cus_123')
   mocks.sessionsCreate.mockResolvedValue({ url: 'https://checkout.example/session' })
+  mocks.sessionsList.mockResolvedValue({ data: [], has_more: false })
+  mocks.subscriptionsList.mockResolvedValue({ data: [], has_more: false })
+  mocks.subscriptionCreateMany.mockResolvedValue({ count: 0 })
+  mocks.lockQuery.mockResolvedValue([])
 })
 
 afterEach(() => {
