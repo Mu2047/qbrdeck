@@ -14,8 +14,18 @@ const FEATURES = [
 ]
 
 // Amounts come from the canonical pricing config (formatRegionalPrice, inside
-// PricingRegionToggle) so this page and the billing page cannot drift.
+// PricingRegionToggle) so this page and the billing page cannot drift. Free is
+// $0 in every region; its bullets mirror the Billing page's FREE list, built
+// from PLAN_LIMITS.FREE.
 const PLANS: MarketingPlan[] = [
+  {
+    key: 'FREE',
+    name: 'Free',
+    desc: 'Try QBR Deck with your first clients',
+    features: ['2 clients', '3 QBRs per month', '3 exports per month', 'Browser preview', 'QBR Deck platform branding', 'Single user'],
+    cta: 'Get started free',
+    popular: false,
+  },
   {
     key: 'SOLO',
     name: 'Solo',

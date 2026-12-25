@@ -37,7 +37,7 @@ describe('long-price threshold (EXECUTABLE)', () => {
 })
 
 describe.each([
-  ['public pricing', toggle, 'text-4xl', 'text-3xl sm:text-4xl md:text-2xl lg:text-4xl'],
+  ['public pricing', toggle, 'text-4xl', 'text-3xl sm:text-4xl lg:text-2xl'],
   ['billing',        billing, 'text-3xl', 'text-2xl lg:text-3xl xl:text-2xl'],
 ])('%s card price (SOURCE-CONTRACT)', (_name, source, shortSize, longSize) => {
   it('wraps /month below the price instead of overflowing', () => {
@@ -55,8 +55,12 @@ describe.each([
   })
 })
 
-describe('billing grid', () => {
-  it('uses two columns until xl beside the fixed sidebar', () => {
+describe('grids', () => {
+  it('billing uses two columns until xl beside the fixed sidebar', () => {
     expect(billing).toContain('<div className="grid md:grid-cols-2 xl:grid-cols-4 gap-4">')
+  })
+
+  it('public pricing fits four cards: one column, two at md, four at lg', () => {
+    expect(toggle).toContain('<div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">')
   })
 })

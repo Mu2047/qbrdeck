@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { PLAN_LIMITS } from '@/lib/limits'
+import { formatPrice } from '@/lib/billing/format-price'
 
 // Source-contract tests: they read the marketing page and the in-app
 // billing page as plain text and regex-match against them. They do NOT
@@ -108,6 +110,44 @@ describe('marketing page — prices come from the canonical pricing config', () 
     expect(marketingSource).toMatch(/key: 'SOLO',\s*name: 'Solo'/)
     expect(marketingSource).toMatch(/key: 'GROWTH',\s*name: 'Growth'/)
     expect(marketingSource).toMatch(/key: 'AGENCY',\s*name: 'Agency'/)
+  })
+})
+
+describe('marketing page — Free plan card', () => {
+  const freeBlock   = marketingSource.match(/name: 'Free'[\s\S]*?\},/)?.[0] ?? ''
+  const toggleSrc   = readSourceLF('app/(marketing)/pricing-region-toggle.tsx')
+  const plansStart  = marketingSource.indexOf('const PLANS: MarketingPlan[] = [')
+
+  it('is the first plan, before Solo, Growth and Agency', () => {
+    expect(marketingSource.slice(plansStart)).toMatch(/^const PLANS: MarketingPlan\[\] = \[\n  \{\n    key: 'FREE',\n    name: 'Free',/)
+    const order = ["name: 'Free'", "name: 'Solo'", "name: 'Growth'", "name: 'Agency'"].map(n => marketingSource.indexOf(n))
+    expect(order.every(i => i > plansStart)).toBe(true)
+    expect([...order].sort((a, b) => a - b)).toEqual(order)
+  })
+
+  it('advertises the canonical PLAN_LIMITS.FREE entitlements', () => {
+    const l = PLAN_LIMITS.FREE
+    expect(freeBlock).toContain(
+      `features: ['${l.clients} clients', '${l.qbrsPerMonth} QBRs per month', '${l.exportPackagesPerMonth} exports per month', 'Browser preview', 'QBR Deck platform branding', 'Single user'],`,
+    )
+    expect(l.teamSeats).toBe(1)
+    expect(l.whiteLabel).toBe(false)
+  })
+
+  it('uses "Get started free", is not highlighted, and links to /sign-up like every card', () => {
+    expect(freeBlock).toContain("cta: 'Get started free',")
+    expect(freeBlock).toContain('popular: false,')
+    expect(toggleSrc).toContain('<Link href="/sign-up" className=')
+  })
+
+  it('Growth stays the only Most popular plan', () => {
+    expect(marketingSource.match(/popular: true/g)).toHaveLength(1)
+    expect(marketingSource.match(/name: 'Growth'[\s\S]*?\},/)?.[0]).toContain('popular: true,')
+  })
+
+  it('Free is $0 in every region (never a regional price)', () => {
+    expect(toggleSrc).toContain("{plan.key === 'FREE'\n              ? <MonthlyPrice price={formatPrice(0, 'USD')} />")
+    expect(formatPrice(0, 'USD')).toBe('$0')
   })
 })
 
