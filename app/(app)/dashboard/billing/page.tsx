@@ -173,7 +173,9 @@ export default async function BillingPage({
       )}
 
       {/* ── Plan cards ────────────────────────────────────────────────────────── */}
-      <div className="grid md:grid-cols-4 gap-4">
+      {/* Two columns until xl: beside the fixed 240px sidebar a 4-column row at
+          md/lg leaves ~56–120px per card, too narrow for any price. */}
+      <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-4">
 
         {/* Free */}
         <div className={`card p-6 flex flex-col ${currentPlan === 'FREE' ? 'ring-2 ring-navy-800' : ''}`}>
@@ -181,10 +183,7 @@ export default async function BillingPage({
             <h2 className="font-bold text-navy-800 text-lg">Free</h2>
             {currentPlan === 'FREE' && <span className="badge-gray">Current</span>}
           </div>
-          <div className="mb-5">
-            <span className="text-3xl font-bold text-navy-800">{formatPrice(0, 'USD')}</span>
-            <span className="text-gray-400 text-sm">/month</span>
-          </div>
+          <MonthlyPrice price={formatPrice(0, 'USD')} />
           <ul className="space-y-2 mb-6 flex-1">
             {buildFeatureList('FREE').map(f => (
               <li key={f} className="flex items-center gap-2 text-sm text-gray-600">
@@ -210,10 +209,7 @@ export default async function BillingPage({
                 <h2 className="font-bold text-navy-800 text-lg">{PLAN_NAMES[planKey]}</h2>
                 {isCurrent && <span className="badge-gray">Current</span>}
               </div>
-              <div className="mb-5">
-                <span className="text-3xl font-bold text-navy-800">{formatRegionalPrice(planKey, displayRegion)}</span>
-                <span className="text-gray-400 text-sm">/month</span>
-              </div>
+              <MonthlyPrice price={formatRegionalPrice(planKey, displayRegion)} />
               <ul className="space-y-2 mb-6 flex-1">
                 {buildFeatureList(planKey).map(f => (
                   <li key={f} className="flex items-center gap-2 text-sm text-gray-600">
@@ -277,6 +273,24 @@ function subscriptionCurrency(priceId: string | null | undefined): BillingCurren
   } catch {
     return null
   }
+}
+
+// ── Plan card price ───────────────────────────────────────────────────────────
+// Display only: receives the already-formatted canonical price string.
+// flex-wrap lets /month drop below the price on a narrow card. Intl prices hold
+// only non-breaking spaces (XOF "55 000 F CFA"), so the old inline spans had no
+// break point and overflowed. A long price (only XOF; "D 7,500" is 7 chars) is
+// a size smaller except in the roomy 2-column lg row; "$49"/"D 2,000" keep
+// text-3xl everywhere.
+
+function MonthlyPrice({ price }: { price: string }) {
+  const size = price.length > 8 ? 'text-2xl lg:text-3xl xl:text-2xl' : 'text-3xl'
+  return (
+    <div className="mb-5 flex flex-wrap items-baseline">
+      <span className={`${size} font-bold text-navy-800 whitespace-nowrap`}>{price}</span>
+      <span className="text-gray-400 text-sm">/month</span>
+    </div>
+  )
 }
 
 // ── Usage row component ───────────────────────────────────────────────────────
