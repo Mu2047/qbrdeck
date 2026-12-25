@@ -186,9 +186,11 @@ export default function LandingPage() {
             <h2 className="text-3xl font-bold text-navy-800 mb-4">Simple, transparent pricing</h2>
             <p className="text-gray-500">Start free. Upgrade when you're ready. Cancel anytime.</p>
             <p className="text-gray-400 text-xs mt-3">
-              Cancellation takes effect at the end of your current billing period. Payments are
-              generally non-refundable and no prorated credits are provided, except where required
-              by law. See our <Link href="/terms" className="underline hover:text-gray-600">Terms</Link>.
+              Upgrades take effect immediately and are prorated for the rest of your billing period,
+              with credit for unused time on your previous plan. Downgrades and cancellations take
+              effect at the end of your current billing period. Other payments are generally
+              non-refundable, except where required by law.
+              See our <Link href="/terms" className="underline hover:text-gray-600">Terms</Link>.
             </p>
           </div>
           {/* Regions come from server config only; with no workspace context

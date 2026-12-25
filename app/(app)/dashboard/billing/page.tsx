@@ -254,9 +254,10 @@ export default async function BillingPage({
       )}
 
       <p className="text-gray-400 text-xs mt-4">
-        Cancel anytime. Cancellation takes effect at the end of your current billing period.
-        Payments are generally non-refundable and no prorated credits are provided, except
-        where required by law. See our{' '}
+        Cancel anytime. Upgrades take effect immediately and are prorated for the rest of your
+        billing period, with credit for unused time on your previous plan. Downgrades and
+        cancellations take effect at the end of your current billing period. Other payments are
+        generally non-refundable, except where required by law. See our{' '}
         <a href="/terms" className="underline hover:text-gray-600">Terms of Service</a>.
       </p>
     </div>

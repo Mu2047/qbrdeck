@@ -101,25 +101,54 @@ describe('plan facts remain accurate on touched surfaces', () => {
   })
 })
 
-describe('cancellation and refund wording', () => {
-  it('marketing page carries concise cancellation/refund wording near pricing', () => {
-    expect(marketingSource).toMatch(/end of your current billing period/i)
-    expect(marketingSource).toMatch(/non-refundable/i)
-  })
+describe('cancellation, plan-change and refund wording', () => {
+  // Stripe prorates upgrades immediately (Portal proration_behavior
+  // always_invoice) and schedules downgrades and cancellations for period end.
+  // The published wording must describe that behaviour, not deny proration.
+  const SHORT_POLICY: Array<[string, RegExp]> = [
+    ['upgrades are immediate', /Upgrades take effect immediately/],
+    ['upgrades are prorated with credit for unused time',
+      /prorated for the rest of your\s+billing period,\s+with credit for unused time on your previous plan/],
+    ['downgrades and cancellations wait for period end',
+      /Downgrades and\s+cancellations take\s+effect at the end of your current billing period/],
+    ['other payments are non-refundable', /Other payments are\s+generally\s+non-refundable, except where required by law/],
+  ]
 
-  it('billing page carries concise cancellation/refund wording', () => {
-    expect(billingSource).toMatch(/end of your current billing period/i)
-    expect(billingSource).toMatch(/non-refundable/i)
+  for (const [label, pattern] of SHORT_POLICY) {
+    it(`marketing page states that ${label}`, () => {
+      expect(marketingSource).toMatch(pattern)
+    })
+
+    it(`billing page states that ${label}`, () => {
+      expect(billingSource).toMatch(pattern)
+    })
+  }
+
+  it('no surface still denies prorated credits', () => {
+    for (const source of [marketingSource, billingSource, termsSource]) {
+      expect(source).not.toMatch(/no prorated credits/i)
+      expect(source).not.toMatch(/do not provide prorated/i)
+    }
   })
 
   it('Terms of Service states cancellation is effective at end of billing period', () => {
     expect(termsSource).toMatch(/[Cc]ancellation takes effect at the end of your current billing period/)
   })
 
+  it('Terms of Service describes prorated upgrades and period-end downgrades', () => {
+    expect(termsSource).toMatch(
+      /If you upgrade to a higher plan, the upgrade takes effect immediately\. You are\s+charged a prorated amount for the remainder of your current billing period, with\s+credit applied for unused time on your previous plan\. If you downgrade to a lower\s+plan, the downgrade takes effect at the end of your current billing period\./
+    )
+  })
+
   it('Terms of Service refund wording matches the approved policy exactly', () => {
     expect(termsSource).toMatch(
-      /Payments are generally non-refundable and we do not provide prorated refunds or\s+credits for partially used billing periods, except where required by applicable\s+law\./
+      /Apart from the upgrade credit described in Section 9, payments are generally\s+non-refundable and we do not provide refunds or credits for partially used billing\s+periods, except where required by applicable law\./
     )
+  })
+
+  it('the Section 9 cross-reference still points at the billing section', () => {
+    expect(termsSource).toMatch(/heading="9\. Billing and automatic renewal"/)
   })
 
   it('Terms of Service does not promise discretionary refunds', () => {
