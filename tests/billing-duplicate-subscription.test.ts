@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { eventStore } from './helpers/stripe-event-store'
 
 // EXECUTABLE regression tests for the duplicate-subscription defect found on
 // the billing Preview (2026-12-14): a Checkout Session opened before the
@@ -101,11 +102,11 @@ vi.mock('@/lib/stripe', () => ({
 
 const DB = vi.hoisted(() => ({
   rows:   new Map<string, any>(),
-  events: new Map<string, { status: string }>(),
   locks:  new Map<string, Promise<void>>(),
 }))
 
-vi.mock('@/lib/prisma', () => {
+vi.mock('@/lib/prisma', async () => {
+  const { eventStore } = await import('./helpers/stripe-event-store')
   const findRow = ({ where }: any) => {
     if (where.workspaceId) return DB.rows.has(where.workspaceId) ? { ...DB.rows.get(where.workspaceId) } : null
     const row = Array.from(DB.rows.values()).find(r => r.stripeCustomerId === where.stripeCustomerId)
@@ -134,11 +135,7 @@ vi.mock('@/lib/prisma', () => {
   const prisma: any = {
     user:        { findUnique: vi.fn(async () => ({ id: 'u_owner', email: 'owner@example.com', name: 'Owner' })) },
     workspace:   { findUnique: vi.fn(async () => null) },
-    stripeEvent: {
-      findUnique: vi.fn(async ({ where }: any) => DB.events.get(where.stripeEventId) ?? null),
-      upsert:     vi.fn(async ({ where }: any) => { DB.events.set(where.stripeEventId, { status: 'PROCESSING' }) }),
-      update:     vi.fn(async ({ where, data }: any) => { DB.events.set(where.stripeEventId, { status: data.status }) }),
-    },
+    stripeEvent: eventStore.table,
     subscription,
   }
   // The Workspace row lock (SELECT … FOR UPDATE) held until the transaction
@@ -290,7 +287,7 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {})
 
   S.sessions.clear(); S.subscriptions.clear(); S.invoices.clear(); S.customers.clear(); S.seq.n = 0
-  DB.rows.clear(); DB.events.clear(); DB.locks.clear()
+  DB.rows.clear(); eventStore.rows.clear(); DB.locks.clear()
   mocks.lockedWorkspaces.length = 0
 
   mocks.auth.mockReturnValue({ userId: 'clerk_owner' })
@@ -517,7 +514,7 @@ describe('webhook — a second live subscription never replaces the original', (
     ] as const) {
       const res = await deliver(id, type, object)
       expect(res.status).toBe(200)
-      expect(DB.events.get(id)?.status).toBe('PROCESSED')
+      expect(eventStore.rows.get(id)?.status).toBe('PROCESSED')
     }
 
     expect(DB.rows.get('ws_a')).toEqual(before)           // plan, subscription, usage: all unchanged
@@ -572,25 +569,17 @@ describe('webhook — a second live subscription never replaces the original', (
     stripeSub('sub_first',  'ws_a', 'price_usd_solo',   'active', { created: 1_700_000_000 })
     stripeSub('sub_second', 'ws_a', 'price_usd_growth', 'active', { created: 1_700_000_001 })
 
-    // Both read "no stored subscription" before either writes.
-    const { prisma } = await import('@/lib/prisma')
-    const staleFree = async () => freeRow('ws_a')
-    ;(prisma.subscription.findUnique as any).mockImplementationOnce(staleFree).mockImplementationOnce(staleFree)
-      .mockImplementationOnce(staleFree).mockImplementationOnce(staleFree)
+    // The workspace lock makes them run one after another, so the second one
+    // already sees the first as stored: no failed event and no retry needed.
     const [first, second] = await Promise.all([
       deliver('evt_c1', 'customer.subscription.created', S.subscriptions.get('sub_first')),
       deliver('evt_c2', 'customer.subscription.created', S.subscriptions.get('sub_second')),
     ])
-    // Exactly one conditional write wins; the loser is FAILED for Stripe to retry.
-    expect([first.status, second.status].sort()).toEqual([200, 500])
+    expect([first.status, second.status]).toEqual([200, 200])
     const winner = DB.rows.get('ws_a').stripeSubscriptionId
     const loser  = winner === 'sub_first' ? 'sub_second' : 'sub_first'
     const loserEvent = loser === 'sub_first' ? 'evt_c1' : 'evt_c2'
-    expect(DB.events.get(loserEvent)?.status).toBe('FAILED')
-
-    // Stripe's retry sees the winner stored: the loser is a reported duplicate, not adopted.
-    const retry = await deliver(loserEvent, 'customer.subscription.created', S.subscriptions.get(loser))
-    expect(retry.status).toBe(200)
+    expect(eventStore.rows.get(loserEvent)?.status).toBe('PROCESSED')
     expect(DB.rows.get('ws_a').stripeSubscriptionId).toBe(winner)
     expect(duplicateAlerts()).toHaveLength(1)
   })
@@ -636,14 +625,14 @@ describe('webhook — a second live subscription never replaces the original', (
 
     const failed = await deliver('evt_mail', 'checkout.session.completed', completed)
     expect(failed.status).toBe(500)
-    expect(DB.events.get('evt_mail')?.status).toBe('FAILED')
+    expect(eventStore.rows.get('evt_mail')?.status).toBe('FAILED')
     expect(S.sessions.get(leftover.id).status).toBe('expired')   // done before the alert was attempted
     expect(S.subscriptions.get('sub_growth').metadata[DUPLICATE_METADATA_KEY]).toBe('sub_solo')
     expect(S.subscriptions.get('sub_growth').metadata).not.toHaveProperty(ALERTED_METADATA_KEY)
 
     const retry = await deliver('evt_mail', 'checkout.session.completed', completed)
     expect(retry.status).toBe(200)
-    expect(DB.events.get('evt_mail')?.status).toBe('PROCESSED')
+    expect(eventStore.rows.get('evt_mail')?.status).toBe('PROCESSED')
     expect(mocks.resendSend).toHaveBeenCalledTimes(2)
     expect(S.subscriptions.get('sub_growth').metadata[ALERTED_METADATA_KEY]).toBeTruthy()
     expect(DB.rows.get('ws_a')).toEqual(before)

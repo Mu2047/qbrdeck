@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { eventStore } from './helpers/stripe-event-store'
 
 // EXECUTABLE tests for the subscription lifecycle fix in the Stripe webhook:
 // an unpaid `incomplete` first subscription grants no paid plan, and
@@ -12,9 +13,6 @@ const mocks = vi.hoisted(() => ({
   subscriptionsRetrieve:  vi.fn(),
   subscriptionsList:      vi.fn(),
   customersRetrieve:      vi.fn(),
-  stripeEventFindUnique:  vi.fn(),
-  stripeEventUpsert:      vi.fn(),
-  stripeEventUpdate:      vi.fn(),
   subscriptionFindUnique: vi.fn(),
   subscriptionUpdate:     vi.fn(),
   subscriptionUpsert:     vi.fn(),
@@ -31,9 +29,10 @@ vi.mock('@/lib/stripe', () => ({
     customers:     { retrieve: mocks.customersRetrieve },
   },
 }))
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
-    stripeEvent:  { findUnique: mocks.stripeEventFindUnique, upsert: mocks.stripeEventUpsert, update: mocks.stripeEventUpdate },
+vi.mock('@/lib/prisma', async () => {
+  const { eventStore } = await import('./helpers/stripe-event-store')
+  const prisma: any = {
+    stripeEvent:  eventStore.table,
     subscription: {
       findUnique: mocks.subscriptionFindUnique,
       update:     mocks.subscriptionUpdate,
@@ -42,8 +41,10 @@ vi.mock('@/lib/prisma', () => ({
       create:     mocks.subscriptionCreate,
     },
     workspace:    { findUnique: mocks.workspaceFindUnique },
-  },
-}))
+  }
+  prisma.$transaction = eventStore.transactionFor(prisma)
+  return { prisma }
+})
 vi.mock('resend', () => ({
   Resend: class { emails = { send: mocks.resendSend } },
 }))
@@ -116,7 +117,7 @@ function deliver(event: { id: string; type: string; object: any }) {
 }
 
 function lastEventStatus() {
-  return mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.status
+  return eventStore.lastStatus()
 }
 
 function writes() {
@@ -150,7 +151,7 @@ beforeEach(() => {
   stripeState = new Map()
   stored = freeRow()
 
-  mocks.stripeEventFindUnique.mockResolvedValue(null)
+  eventStore.clear()
   mocks.subscriptionFindUnique.mockImplementation(async ({ where }: any) => {
     if (where.stripeCustomerId) return stored ? { workspaceId: stored.workspaceId } : null
     return stored ? { ...stored } : null
@@ -341,7 +342,6 @@ describe('idempotency and fail-closed behaviour', () => {
     await deliver({ id: 'evt_exp_1', type: 'customer.subscription.updated', object: stripeState.get(SUB_EXPIRED) })
     expect(writes()).toHaveLength(1)
 
-    mocks.stripeEventFindUnique.mockResolvedValueOnce({ status: 'PROCESSED' })
     const same = await deliver({ id: 'evt_exp_1', type: 'customer.subscription.updated', object: stripeState.get(SUB_EXPIRED) })
     expect(await same.json()).toEqual({ received: true, idempotent: true })
 
@@ -363,7 +363,7 @@ describe('idempotency and fail-closed behaviour', () => {
     stripeState.set('sub_1', subscription('price_usd_solo', 'some_future_status'))
     const res = await deliver({ id: 'evt_weird', type: 'customer.subscription.updated', object: stripeState.get('sub_1') })
     expect(res.status).toBe(500)
-    expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/Unrecognized Stripe subscription status/)
+    expect(eventStore.lastError()).toMatch(/Unrecognized Stripe subscription status/)
     expectNoSubscriptionWrite()
     expect(stored).toMatchObject({ plan: 'SOLO' })
   })

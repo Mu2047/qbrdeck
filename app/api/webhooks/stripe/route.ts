@@ -1,13 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { stripe } from '@/lib/stripe'
 import { prisma } from '@/lib/prisma'
-import { PAYMENT_GRACE_PERIOD_DAYS } from '@/lib/subscription-access'
+import { PAYMENT_GRACE_PERIOD_DAYS, formatGraceDeadline } from '@/lib/subscription-access'
 import { getSubscriptionPeriod } from '@/lib/stripe-subscription-period'
 import { resolvePlanFromStripePrice } from '@/lib/billing/regional-prices'
 import { resolveInvoiceSubscription } from '@/lib/stripe-invoice-subscription'
 import { expireOtherOpenCheckoutSessions } from '@/lib/billing/checkout-sessions'
 import { reportDuplicateSubscription } from '@/lib/billing/duplicate-subscription'
+import {
+  ClaimLostError, claimEvent, completeClaim, failClaim, withClaimedWorkspace, type EventClaim,
+} from '@/lib/billing/webhook-claims'
+import type { Prisma } from '@prisma/client'
 import type Stripe from 'stripe'
+
+// A run may never outlive its claim on the event (see lib/billing/webhook-claims.ts).
+export const maxDuration = 60
 
 // Plan comes ONLY from an approved Stripe Price mapping (any region/currency
 // of a plan resolves to that one plan). An unknown or missing Price throws
@@ -21,6 +28,11 @@ function getPlanFromPriceId(priceId?: string): 'SOLO' | 'GROWTH' | 'AGENCY' {
 
 // Statuses whose Price sets the stored plan — unchanged from before: access
 // within them (grace, unpaid, paused) is decided by lib/subscription-access.
+// Stripe reads made while the workspace row is locked. Creating clients and
+// QBRs waits on that lock and gives up after 5 seconds, so a slow Stripe must
+// fail the event (Stripe redelivers it) rather than hold the lock.
+const LOCKED_READ = { timeout: 3_000, maxNetworkRetries: 0 }
+
 const PLAN_BEARING_STATUSES = new Set<string>(['active', 'trialing', 'past_due', 'unpaid', 'paused'])
 // The first invoice has not been paid: the subscription is recorded (so a
 // duplicate Checkout stays blocked) but it grants no paid plan yet.
@@ -65,8 +77,8 @@ async function resolveWorkspaceId(customerId: string): Promise<string | null> {
 const LIVE_STATUSES     = new Set<string>(['active', 'trialing'])
 const TERMINAL_STATUSES = new Set<string>(['canceled', 'incomplete_expired'])
 
-async function loadStored(workspaceId: string): Promise<{ exists: boolean; storedId: string | null }> {
-  const row = await prisma.subscription.findUnique({
+async function loadStored(tx: Prisma.TransactionClient, workspaceId: string): Promise<{ exists: boolean; storedId: string | null }> {
+  const row = await tx.subscription.findUnique({
     where:  { workspaceId },
     select: { stripeSubscriptionId: true },
   })
@@ -77,7 +89,7 @@ async function loadStored(workspaceId: string): Promise<{ exists: boolean; store
 // throws, so an outage can never be mistaken for "stored subscription gone".
 async function retrieveSubscriptionOrNull(id: string): Promise<Stripe.Subscription | null> {
   try {
-    return await stripe.subscriptions.retrieve(id)
+    return await stripe.subscriptions.retrieve(id, LOCKED_READ)
   } catch (err: any) {
     if (err?.code === 'resource_missing' || err?.statusCode === 404) return null
     throw err
@@ -115,7 +127,7 @@ async function decideAuthority(storedId: string | null, incoming: Stripe.Subscri
 // rather than guess when the answer cannot be determined safely.
 async function findNewestLiveSubscription(customerId: string, excludeId: string): Promise<Stripe.Subscription | null> {
   // The default list status already excludes canceled subscriptions.
-  const page = await stripe.subscriptions.list({ customer: customerId, limit: 100 })
+  const page = await stripe.subscriptions.list({ customer: customerId, limit: 100 }, LOCKED_READ)
   if (page.has_more) {
     throw new Error(`customer ${customerId} has too many subscriptions to choose a replacement safely`)
   }
@@ -131,6 +143,26 @@ async function findNewestLiveSubscription(customerId: string, excludeId: string)
   return live[0]
 }
 
+// Payment grace for a subscription in `status`. The seven days start with
+// whichever event first shows the failed payment — Stripe may deliver
+// customer.subscription.updated (past_due) before or after
+// invoice.payment_failed — and later events never move the deadline. A paid
+// subscription clears it. Dates left beside a stored live status belong to an
+// earlier, settled failure and are never reused.
+function graceFor(
+  status: string,
+  stored: { stripeStatus: string | null; pastDueAt: Date | null; graceEndsAt: Date | null } | null,
+): { pastDueAt?: Date | null; graceEndsAt?: Date | null } {
+  if (LIVE_STATUSES.has(status)) return { pastDueAt: null, graceEndsAt: null }
+  if (status !== 'past_due')     return {}
+
+  const running = !!stored?.pastDueAt && !!stored.graceEndsAt && !LIVE_STATUSES.has(stored.stripeStatus ?? '')
+  if (running) return {}
+
+  const now = new Date()
+  return { pastDueAt: now, graceEndsAt: new Date(now.getTime() + PAYMENT_GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000) }
+}
+
 // The single write path for a subscription that has authority over an
 // existing workspace row. Conditional on the stored id still being
 // `previousId`: a concurrent change makes the write miss, and it throws so
@@ -143,6 +175,7 @@ async function findNewestLiveSubscription(customerId: string, excludeId: string)
 // Portal plan change on the same subscription never does either (renewals
 // reset through invoice.paid's billing-period check, unchanged).
 async function applySubscriptionState(
+  tx: Prisma.TransactionClient,
   workspaceId: string,
   sub: Stripe.Subscription,
   previousId: string | null,
@@ -150,12 +183,15 @@ async function applySubscriptionState(
   const customerId       = sub.customer as string
   const priceId          = sub.items.data[0]?.price.id
   const plan             = planForSubscription(sub, priceId)
-  const isRecovered      = LIVE_STATUSES.has(sub.status)
   const ownershipChanged = sub.id !== previousId
   const period           = getSubscriptionPeriod(sub, priceId)
-  const paidStarts       = plan !== 'FREE' && (ownershipChanged || (await loadStoredPlan(workspaceId)) === 'FREE')
+  const stored           = await tx.subscription.findUnique({
+    where:  { workspaceId },
+    select: { plan: true, stripeStatus: true, pastDueAt: true, graceEndsAt: true },
+  })
+  const paidStarts       = plan !== 'FREE' && (ownershipChanged || stored?.plan === 'FREE')
 
-  const result = await prisma.subscription.updateMany({
+  const result = await tx.subscription.updateMany({
     where: { workspaceId, stripeSubscriptionId: previousId },
     data: {
       plan,
@@ -168,16 +204,11 @@ async function applySubscriptionState(
       stripeCurrentPeriodEnd:   period.end,
       currentPeriodEnd:         period.end,
       cancelAtPeriodEnd:        sub.cancel_at_period_end,
-      ...(isRecovered ? { pastDueAt: null, graceEndsAt: null } : {}),
+      ...graceFor(sub.status, ownershipChanged ? null : stored),
       ...(paidStarts ? { qbrCount: 0, exportCount: 0, periodStart: period.start } : {}),
     },
   })
   assertWritten(result.count, workspaceId, previousId)
-}
-
-async function loadStoredPlan(workspaceId: string): Promise<string | null> {
-  const row = await prisma.subscription.findUnique({ where: { workspaceId }, select: { plan: true } })
-  return row?.plan ?? null
 }
 
 function assertWritten(count: number, workspaceId: string, expectedId: string | null): void {
@@ -211,58 +242,49 @@ export async function POST(req: NextRequest) {
 
   const { id: stripeEventId, type: eventType } = event
 
-  const existingEvent = await prisma.stripeEvent.findUnique({ where: { stripeEventId } })
-
-  if (existingEvent) {
-    if (existingEvent.status === 'PROCESSED') return NextResponse.json({ received: true, idempotent: true })
-    if (existingEvent.status === 'PROCESSING') return NextResponse.json({ received: true, processing: true })
-  }
-
-  await prisma.stripeEvent.upsert({
-    where:  { stripeEventId },
-    update: { status: 'PROCESSING', retryCount: { increment: existingEvent ? 1 : 0 }, updatedAt: new Date() },
-    create: { stripeEventId, eventType, status: 'PROCESSING', receivedAt: new Date() },
-  })
+  const result = await claimEvent(stripeEventId, eventType)
+  if (result.kind === 'done') return NextResponse.json({ received: true, idempotent: true })
+  // Not a 2xx: if the run holding the claim dies, Stripe has to deliver again.
+  if (result.kind === 'busy') return NextResponse.json({ error: 'Event is being processed' }, { status: 503 })
+  const { claim } = result
 
   try {
-    await handleEvent(event)
-    await prisma.stripeEvent.update({
-      where: { stripeEventId },
-      data:  { status: 'PROCESSED', processedAt: new Date(), errorMessage: null },
-    })
+    await handleEvent(event, claim)
+    await completeClaim(claim)
     return NextResponse.json({ received: true })
   } catch (err: any) {
     const safeMessage = typeof err.message === 'string' ? err.message.slice(0, 500) : 'Unknown error'
     console.error(`[webhook] Handler failed for ${eventType} (${stripeEventId}):`, safeMessage)
-    await prisma.stripeEvent.update({ where: { stripeEventId }, data: { status: 'FAILED', errorMessage: safeMessage } })
+    // A lost claim belongs to the delivery that took it over.
+    if (!(err instanceof ClaimLostError)) await failClaim(claim, safeMessage)
     return NextResponse.json({ error: 'Handler failed' }, { status: 500 })
   }
 }
 
-async function handleEvent(event: Stripe.Event): Promise<void> {
+async function handleEvent(event: Stripe.Event, claim: EventClaim): Promise<void> {
   switch (event.type) {
     case 'checkout.session.completed':
-      await handleCheckoutCompleted(event.data.object as Stripe.Checkout.Session)
+      await handleCheckoutCompleted(event.data.object as Stripe.Checkout.Session, claim)
       break
     case 'customer.subscription.created':
     case 'customer.subscription.updated':
-      await handleSubscriptionUpdated(event.data.object as Stripe.Subscription, event.type)
+      await handleSubscriptionUpdated(event.data.object as Stripe.Subscription, event.type, claim)
       break
     case 'customer.subscription.deleted':
-      await handleSubscriptionDeleted(event.data.object as Stripe.Subscription)
+      await handleSubscriptionDeleted(event.data.object as Stripe.Subscription, claim)
       break
     case 'invoice.paid':
-      await handleInvoicePaid(event.data.object as Stripe.Invoice)
+      await handleInvoicePaid(event.data.object as Stripe.Invoice, claim)
       break
     case 'invoice.payment_failed':
-      await handleInvoicePaymentFailed(event.data.object as Stripe.Invoice)
+      await handleInvoicePaymentFailed(event.data.object as Stripe.Invoice, claim)
       break
     default:
       console.log(`[webhook] Unhandled event type: ${event.type}`)
   }
 }
 
-async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promise<void> {
+async function handleCheckoutCompleted(session: Stripe.Checkout.Session, claim: EventClaim): Promise<void> {
   const customerId     = session.customer as string
   const subscriptionId = session.subscription as string
 
@@ -271,45 +293,61 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
     return
   }
 
-  const sub = await stripe.subscriptions.retrieve(subscriptionId)
-
   const workspaceId = session.metadata?.workspaceId ?? await resolveWorkspaceId(customerId)
 
   if (!workspaceId) {
     throw new Error(`checkout.session.completed: unable to resolve workspace for customer ${customerId}`)
   }
 
+  const outcome = await withClaimedWorkspace(claim, workspaceId, tx =>
+    recordCheckout(tx, workspaceId, customerId, subscriptionId))
+  if (outcome.kind === 'none') return
+
+  // The workspace is subscribed: no other session of it may stay payable.
+  // Expiry first: reporting throws (event retried) if the alert can't be sent.
+  await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
+  if (outcome.kind === 'duplicate') {
+    await reportDuplicateSubscription(workspaceId, outcome.storedId, outcome.sub, 'checkout.session.completed')
+  }
+}
+
+type CheckoutOutcome =
+  | { kind: 'none' }
+  | { kind: 'activated' }
+  | { kind: 'duplicate'; storedId: string; sub: Stripe.Subscription }
+
+async function recordCheckout(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  customerId: string,
+  subscriptionId: string,
+): Promise<CheckoutOutcome> {
+  const sub = await stripe.subscriptions.retrieve(subscriptionId, LOCKED_READ)
+
   // Existing row: a delayed checkout for an older (or now-ended) subscription
   // must not replace a newer one, and a retried checkout for the current
   // subscription must not reset usage — applySubscriptionState handles both.
-  const { exists, storedId } = await loadStored(workspaceId)
+  const { exists, storedId } = await loadStored(tx, workspaceId)
   if (exists) {
     const authority = await decideAuthority(storedId, sub)
     if (!authority.apply) {
       logIgnored('checkout.session.completed', sub.id, storedId, authority.reason)
-      if (authority.reason === 'duplicate' && storedId) {
-        // Expiry first: reporting throws (event retried) if the alert can't be sent.
-        await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
-        await reportDuplicateSubscription(workspaceId, storedId, sub, 'checkout.session.completed')
-      }
-      return
+      return authority.reason === 'duplicate' && storedId ? { kind: 'duplicate', storedId, sub } : { kind: 'none' }
     }
     // decideAuthority approves a terminal subscription only when it IS the
     // stored one: it has ended, so it takes the deletion path.
     if (TERMINAL_STATUSES.has(sub.status) && storedId === sub.id) {
-      await handleSubscriptionDeleted(sub)
-      return
+      await endSubscription(tx, workspaceId, sub)
+      return { kind: 'none' }
     }
-    await applySubscriptionState(workspaceId, sub, storedId)
-    // The workspace is subscribed now: no other session of it may stay payable.
-    await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
-    return
+    await applySubscriptionState(tx, workspaceId, sub, storedId)
+    return { kind: 'activated' }
   }
 
   // No row yet and the subscription already ended: nothing to record.
   if (TERMINAL_STATUSES.has(sub.status)) {
     logIgnored('checkout.session.completed', sub.id, null, 'terminal')
-    return
+    return { kind: 'none' }
   }
 
   // No row yet: first subscription for this workspace. create (not upsert) so
@@ -336,51 +374,56 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
     graceEndsAt: null,
   }
 
-  await prisma.subscription.create({
+  await tx.subscription.create({
     data: { workspaceId, ...subscriptionData, exportedQbrIds: '[]' },
   })
-  await expireOtherOpenCheckoutSessions(customerId, workspaceId, session.id)
+  return { kind: 'activated' }
 }
 
 async function handleSubscriptionUpdated(
   eventSub: Stripe.Subscription,
-  eventType = 'customer.subscription.updated',
+  eventType: string,
+  claim: EventClaim,
 ): Promise<void> {
-  // The payload may be stale or out of order; Stripe's current state wins.
-  const sub        = await stripe.subscriptions.retrieve(eventSub.id)
-  const customerId = sub.customer as string
+  const customerId = eventSub.customer as string
 
   const workspaceId = await resolveWorkspaceId(customerId)
   if (!workspaceId) {
     throw new Error(`customer.subscription.updated: unable to resolve workspace for customer ${customerId}`)
   }
 
-  const { storedId } = await loadStored(workspaceId)
-  const authority = await decideAuthority(storedId, sub)
-  if (!authority.apply) {
-    logIgnored(eventType, sub.id, storedId, authority.reason)
-    if (authority.reason === 'duplicate' && storedId) {
-      await reportDuplicateSubscription(workspaceId, storedId, sub, eventType)
+  const duplicate = await withClaimedWorkspace(claim, workspaceId, async (tx) => {
+    // The payload may be stale or out of order; Stripe's current state wins.
+    const sub = await stripe.subscriptions.retrieve(eventSub.id, LOCKED_READ)
+    assertSubscriptionCustomer(sub, customerId, eventType)
+
+    const { storedId } = await loadStored(tx, workspaceId)
+    const authority = await decideAuthority(storedId, sub)
+    if (!authority.apply) {
+      logIgnored(eventType, sub.id, storedId, authority.reason)
+      return authority.reason === 'duplicate' && storedId ? { storedId, sub } : null
     }
-    return
-  }
 
-  // decideAuthority approves a terminal subscription only when it IS the
-  // stored one, so a delayed terminal event for an older subscription never
-  // gets here. incomplete_expired never produces a deleted event, so this is
-  // where an unpaid first subscription ends — through the deletion path.
-  if (TERMINAL_STATUSES.has(sub.status) && storedId === sub.id) {
-    await handleSubscriptionDeleted(sub)
-    return
-  }
+    // decideAuthority approves a terminal subscription only when it IS the
+    // stored one, so a delayed terminal event for an older subscription never
+    // gets here. incomplete_expired never produces a deleted event, so this is
+    // where an unpaid first subscription ends — through the deletion path.
+    if (TERMINAL_STATUSES.has(sub.status) && storedId === sub.id) {
+      await endSubscription(tx, workspaceId, sub)
+      return null
+    }
 
-  await applySubscriptionState(workspaceId, sub, storedId)
+    await applySubscriptionState(tx, workspaceId, sub, storedId)
+    return null
+  })
+
+  if (duplicate) await reportDuplicateSubscription(workspaceId, duplicate.storedId, duplicate.sub, eventType)
 }
 
 // The only path that ends a subscription: customer.subscription.deleted, and
 // a terminal status (canceled, incomplete_expired) reported for the CURRENT
 // subscription by customer.subscription.updated or checkout.session.completed.
-async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void> {
+async function handleSubscriptionDeleted(sub: Stripe.Subscription, claim: EventClaim): Promise<void> {
   const customerId = sub.customer as string
 
   const workspaceId = await resolveWorkspaceId(customerId)
@@ -388,9 +431,15 @@ async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void
     throw new Error(`customer.subscription.deleted: unable to resolve workspace for customer ${customerId}`)
   }
 
+  await withClaimedWorkspace(claim, workspaceId, tx => endSubscription(tx, workspaceId, sub))
+}
+
+async function endSubscription(tx: Prisma.TransactionClient, workspaceId: string, sub: Stripe.Subscription): Promise<void> {
+  const customerId = sub.customer as string
+
   // Only the workspace's current subscription may end it. A stale or retried
   // delete for a replaced subscription is acknowledged as a no-op.
-  const { storedId } = await loadStored(workspaceId)
+  const { storedId } = await loadStored(tx, workspaceId)
   if (storedId !== sub.id) {
     logIgnored('customer.subscription.deleted', sub.id, storedId, 'not current')
     return
@@ -401,7 +450,7 @@ async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void
   // throws inside findNewestLiveSubscription (event FAILED, nothing written).
   const replacement = await findNewestLiveSubscription(customerId, sub.id)
   if (replacement) {
-    await applySubscriptionState(workspaceId, replacement, storedId)
+    await applySubscriptionState(tx, workspaceId, replacement, storedId)
     return
   }
 
@@ -413,7 +462,7 @@ async function handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void
   // subscriber to their currency's configuration (lib/billing/portal-config.ts).
   // It is NOT evidence of an active subscription or entitlement — plan, status
   // and stripeSubscriptionId are, and they are reset here.
-  const result = await prisma.subscription.updateMany({
+  const result = await tx.subscription.updateMany({
     where: { workspaceId, stripeSubscriptionId: sub.id },
     data: {
       plan:                 'FREE',
@@ -461,7 +510,7 @@ function assertSubscriptionCustomer(sub: Stripe.Subscription, customerId: string
   }
 }
 
-async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
+async function handleInvoicePaid(invoice: Stripe.Invoice, claim: EventClaim): Promise<void> {
   const target = resolveInvoiceTarget(invoice, 'invoice.paid')
   if (!target) return
   const { customerId, subscriptionId } = target
@@ -471,55 +520,57 @@ async function handleInvoicePaid(invoice: Stripe.Invoice): Promise<void> {
     throw new Error(`invoice.paid: unable to resolve workspace for customer ${customerId}`)
   }
 
-  const existing = await prisma.subscription.findUnique({
-    where:  { workspaceId },
-    select: { plan: true, periodStart: true, stripeSubscriptionId: true },
+  await withClaimedWorkspace(claim, workspaceId, async (tx) => {
+    const existing = await tx.subscription.findUnique({
+      where:  { workspaceId },
+      select: { plan: true, periodStart: true, stripeSubscriptionId: true, stripeStatus: true, pastDueAt: true, graceEndsAt: true },
+    })
+
+    // Invoices never make a subscription current; one for an obsolete
+    // subscription must not touch status, period or usage.
+    if (!existing || existing.stripeSubscriptionId !== subscriptionId) {
+      logIgnored('invoice.paid', subscriptionId, existing?.stripeSubscriptionId ?? null, 'not current')
+      return
+    }
+
+    const sub    = await stripe.subscriptions.retrieve(subscriptionId, LOCKED_READ)
+    assertSubscriptionCustomer(sub, customerId, 'invoice.paid')
+    const period = getSubscriptionPeriod(sub, sub.items.data[0]?.price.id)
+
+    // Compared with periodStart (when the usage counters last started), never
+    // with stripeCurrentPeriodStart: at a renewal Stripe sends
+    // customer.subscription.updated about an hour before invoice.paid, so the
+    // stored Stripe period is already the new one and the reset would be missed.
+    // A same-period invoice (Portal upgrade, retry) never resets. A first
+    // payment (stored plan still FREE) is reset by applySubscriptionState.
+    const newPeriodStart = period.start
+    const periodChanged  = existing.plan !== 'FREE' && newPeriodStart.getTime() > existing.periodStart.getTime()
+
+    const result = await tx.subscription.updateMany({
+      where: { workspaceId, stripeSubscriptionId: subscriptionId },
+      data: {
+        stripeCustomerId:         customerId,
+        status:                   sub.status,
+        stripeStatus:             sub.status,
+        stripeCurrentPeriodStart: newPeriodStart,
+        stripeCurrentPeriodEnd:   period.end,
+        currentPeriodEnd:         period.end,
+        cancelAtPeriodEnd:        sub.cancel_at_period_end,
+        // Paying one invoice while another is still overdue keeps the deadline.
+        ...graceFor(sub.status, existing),
+        ...(periodChanged ? {
+          qbrCount:       0,
+          exportCount:    0,
+          exportedQbrIds: '[]',
+          periodStart:    newPeriodStart,
+        } : {}),
+      },
+    })
+    assertWritten(result.count, workspaceId, subscriptionId)
   })
-
-  // Invoices never make a subscription current; one for an obsolete
-  // subscription must not touch status, period or usage.
-  if (!existing || existing.stripeSubscriptionId !== subscriptionId) {
-    logIgnored('invoice.paid', subscriptionId, existing?.stripeSubscriptionId ?? null, 'not current')
-    return
-  }
-
-  const sub    = await stripe.subscriptions.retrieve(subscriptionId)
-  assertSubscriptionCustomer(sub, customerId, 'invoice.paid')
-  const period = getSubscriptionPeriod(sub, sub.items.data[0]?.price.id)
-
-  // Compared with periodStart (when the usage counters last started), never
-  // with stripeCurrentPeriodStart: at a renewal Stripe sends
-  // customer.subscription.updated about an hour before invoice.paid, so the
-  // stored Stripe period is already the new one and the reset would be missed.
-  // A same-period invoice (Portal upgrade, retry) never resets. A first
-  // payment (stored plan still FREE) is reset by applySubscriptionState.
-  const newPeriodStart = period.start
-  const periodChanged  = existing.plan !== 'FREE' && newPeriodStart.getTime() > existing.periodStart.getTime()
-
-  const result = await prisma.subscription.updateMany({
-    where: { workspaceId, stripeSubscriptionId: subscriptionId },
-    data: {
-      stripeCustomerId:         customerId,
-      status:                   sub.status,
-      stripeStatus:             sub.status,
-      stripeCurrentPeriodStart: newPeriodStart,
-      stripeCurrentPeriodEnd:   period.end,
-      currentPeriodEnd:         period.end,
-      cancelAtPeriodEnd:        sub.cancel_at_period_end,
-      pastDueAt:   null,
-      graceEndsAt: null,
-      ...(periodChanged ? {
-        qbrCount:       0,
-        exportCount:    0,
-        exportedQbrIds: '[]',
-        periodStart:    newPeriodStart,
-      } : {}),
-    },
-  })
-  assertWritten(result.count, workspaceId, subscriptionId)
 }
 
-async function handleInvoicePaymentFailed(invoice: Stripe.Invoice): Promise<void> {
+async function handleInvoicePaymentFailed(invoice: Stripe.Invoice, claim: EventClaim): Promise<void> {
   const target = resolveInvoiceTarget(invoice, 'invoice.payment_failed')
   if (!target) return
   const { customerId, subscriptionId } = target
@@ -529,38 +580,52 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice): Promise<void
     throw new Error(`invoice.payment_failed: unable to resolve workspace for customer ${customerId}`)
   }
 
-  const existing = await prisma.subscription.findUnique({
-    where:  { workspaceId },
-    select: { pastDueAt: true, stripeSubscriptionId: true },
+  const notice = await withClaimedWorkspace(claim, workspaceId, async (tx) => {
+    const existing = await tx.subscription.findUnique({
+      where:  { workspaceId },
+      select: { stripeSubscriptionId: true, stripeStatus: true, pastDueAt: true, graceEndsAt: true },
+    })
+
+    // An obsolete subscription's failed invoice must not change status, start a
+    // grace period, or email the owner.
+    if (!existing || existing.stripeSubscriptionId !== subscriptionId) {
+      logIgnored('invoice.payment_failed', subscriptionId, existing?.stripeSubscriptionId ?? null, 'not current')
+      return null
+    }
+
+    const sub = await stripe.subscriptions.retrieve(subscriptionId, LOCKED_READ)
+    assertSubscriptionCustomer(sub, customerId, 'invoice.payment_failed')
+
+    // Only an overdue subscription gets a warning. If it is live again, the
+    // customer has paid since this event was sent. A never-paid (incomplete)
+    // or ended one has no paid access to warn about.
+    if (sub.status !== 'past_due' && sub.status !== 'unpaid') {
+      logIgnored('invoice.payment_failed', subscriptionId, existing.stripeSubscriptionId, `subscription is ${sub.status}`)
+      return null
+    }
+
+    const grace = graceFor(sub.status, existing)
+    const result = await tx.subscription.updateMany({
+      where: { workspaceId, stripeSubscriptionId: subscriptionId },
+      data: { status: sub.status, stripeStatus: sub.status, ...grace },
+    })
+    assertWritten(result.count, workspaceId, subscriptionId)
+    return { graceEndsAt: grace.graceEndsAt ?? existing.graceEndsAt }
   })
 
-  // An obsolete subscription's failed invoice must not change status, start a
-  // grace period, or email the owner.
-  if (!existing || existing.stripeSubscriptionId !== subscriptionId) {
-    logIgnored('invoice.payment_failed', subscriptionId, existing?.stripeSubscriptionId ?? null, 'not current')
-    return
-  }
-
-  const sub = await stripe.subscriptions.retrieve(subscriptionId)
-  assertSubscriptionCustomer(sub, customerId, 'invoice.payment_failed')
-
-  const now = new Date()
-  const graceUpdate = existing.pastDueAt
-    ? {}
-    : { pastDueAt: now, graceEndsAt: new Date(now.getTime() + PAYMENT_GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000) }
-
-  const result = await prisma.subscription.updateMany({
-    where: { workspaceId, stripeSubscriptionId: subscriptionId },
-    data: { status: sub.status, stripeStatus: sub.status, ...graceUpdate },
-  })
-  assertWritten(result.count, workspaceId, subscriptionId)
-
-  await sendPaymentFailedEmail(workspaceId).catch(err => {
-    console.error('[webhook] Payment failed email error:', err?.message)
+  if (!notice) return
+  await sendPaymentFailedEmail(workspaceId, claim.stripeEventId, notice).catch(err => {
+    console.error(`[webhook] Payment failed email NOT sent for workspace ${workspaceId} (${claim.stripeEventId}): ${err?.message}`)
   })
 }
 
-async function sendPaymentFailedEmail(workspaceId: string): Promise<void> {
+// Every failed attempt sends one email, always with the ORIGINAL deadline.
+// Throws when it could not be sent; the caller logs it.
+async function sendPaymentFailedEmail(
+  workspaceId: string,
+  stripeEventId: string,
+  notice: { graceEndsAt: Date | null },
+): Promise<void> {
   const workspace = await prisma.workspace.findUnique({
     where:   { id: workspaceId },
     include: { members: { where: { role: 'OWNER' }, include: { user: true }, take: 1 } },
@@ -575,7 +640,15 @@ async function sendPaymentFailedEmail(workspaceId: string): Promise<void> {
   const { Resend } = await import('resend')
   const resend = new Resend(process.env.RESEND_API_KEY)
 
-  await resend.emails.send({
+  const inGrace = !!notice.graceEndsAt && new Date() < notice.graceEndsAt
+  const access  = inGrace
+    ? `Your plan stays active until <strong>${formatGraceDeadline(notice.graceEndsAt!)}</strong>. Please update your payment details before then.`
+    : 'There is no grace period left for this payment, so your workspace now has Free plan limits. Your clients and QBRs are kept. Update your payment details to restore your plan.'
+
+  // Resend resolves with { error } for a rejected email and throws only on
+  // network failures; both must be logged. The key makes Resend drop a repeat
+  // if this event is processed again after a crash (kept for 24 hours).
+  const { error } = await resend.emails.send({
     from:    'billing@misecuretechsolutions.com',
     to:      ownerEmail,
     subject: 'Action required: Payment failed for QBR Deck',
@@ -584,8 +657,7 @@ async function sendPaymentFailedEmail(workspaceId: string): Promise<void> {
         <h2 style="color: #0C101C;">Payment failed</h2>
         <p style="color: #374151;">
           We were unable to process your payment for <strong>QBR Deck</strong>.
-          Your account will remain active for <strong>${PAYMENT_GRACE_PERIOD_DAYS} days</strong>
-          while you update your payment details.
+          ${access}
         </p>
         <a href="${process.env.NEXT_PUBLIC_APP_URL}/dashboard/billing"
            style="display:inline-block;margin-top:16px;padding:12px 24px;background:#0C101C;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">
@@ -596,5 +668,6 @@ async function sendPaymentFailedEmail(workspaceId: string): Promise<void> {
         </p>
       </div>
     `,
-  })
+  }, { idempotencyKey: `payment-failed/${stripeEventId}/${inGrace ? 'grace' : 'ended'}` })
+  if (error) throw new Error(error.message)
 }

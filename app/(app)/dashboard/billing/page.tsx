@@ -14,6 +14,7 @@ import { getWorkspaceContext } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { Check, Zap } from 'lucide-react'
 import { BillingButton } from './billing-button'
+import { PaymentWarning } from '../payment-warning'
 
 export default async function BillingPage({
   searchParams,
@@ -110,6 +111,8 @@ export default async function BillingPage({
           Current plan: <span className="font-medium text-navy-800">{PLAN_NAMES[currentPlan]}</span>
         </p>
       </div>
+
+      <PaymentWarning subscription={accessSub} canManageBilling={canManageBilling} />
 
       {/* ── Usage card — shown for all plans ─────────────────────────────────── */}
       <div className={`card p-5 mb-8 ${currentPlan === 'FREE' ? 'bg-amber-50 border border-amber-200' : 'bg-gray-50 border border-gray-200'}`}>

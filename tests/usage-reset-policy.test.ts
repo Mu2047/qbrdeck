@@ -55,8 +55,8 @@ vi.mock('@/lib/prisma', () => {
     subscription,
     stripeEvent: {
       findUnique: vi.fn(async ({ where }: any) => mocks.events.get(where.stripeEventId) ?? null),
-      upsert:     vi.fn(async () => {}),
-      update:     vi.fn(async ({ where, data }: any) => { mocks.events.set(where.stripeEventId, { status: data.status }) }),
+      create:     vi.fn(async ({ data }: any) => { mocks.events.set(data.stripeEventId, { status: data.status }) }),
+      updateMany: vi.fn(async ({ where, data }: any) => { mocks.events.set(where.stripeEventId, { ...mocks.events.get(where.stripeEventId), ...data }); return { count: 1 } }),
     },
     client:      { findFirst: vi.fn(async () => ({ id: 'client_1', name: 'Acme' })) },
     qBR:         {

@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import type Stripe from 'stripe'
 import { stripe } from '@/lib/stripe'
 
@@ -130,6 +131,8 @@ async function sendAlertEmail(to: string, report: DuplicateSubscriptionReport): 
     .join('')
   // Resend resolves with { error } for API-level failures (bad key, unverified
   // domain, rate limit) and throws only on network ones; both must count.
+  // The key makes Resend drop an identical alert sent again after a crash.
+  const idempotencyKey = `duplicate-subscription/${createHash('sha256').update(`${to}\n${rows}`).digest('hex').slice(0, 40)}`
   const { data, error } = await resend.emails.send({
     from:    'billing@misecuretechsolutions.com',
     to,
@@ -141,7 +144,7 @@ async function sendAlertEmail(to: string, report: DuplicateSubscriptionReport): 
         or refunded. Follow docs/runbooks/duplicate-subscription-recovery.md.</p>
         <table>${rows}</table>
       </div>`,
-  })
+  }, { idempotencyKey })
   if (error) throw new Error(`duplicate subscription alert email failed for ${report.duplicateId}: ${error.message}`)
   console.log(`[billing] duplicate subscription alert for ${report.duplicateId} accepted by Resend (${data?.id})`)
 }

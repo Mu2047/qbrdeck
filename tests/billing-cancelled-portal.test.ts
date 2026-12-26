@@ -60,8 +60,8 @@ vi.mock('@/lib/prisma', () => {
       },
       stripeEvent: {
         findUnique: vi.fn(async () => null),
-        upsert:     vi.fn(async () => ({})),
-        update:     vi.fn(async () => ({})),
+        create:     vi.fn(async () => ({})),
+        updateMany: vi.fn(async () => ({ count: 1 })),
       },
       subscription: {
         findUnique: vi.fn(async (args: any) => find(args)),

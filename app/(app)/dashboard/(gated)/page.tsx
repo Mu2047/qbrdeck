@@ -9,6 +9,7 @@ import { formatQbrDate, formatQbrQuarter } from '@/lib/qbr-display'
 import { getWorkspaceContext } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { getEffectivePlan } from '@/lib/subscription-access'
+import { PaymentWarning } from '../payment-warning'
 
 async function getReminders(workspaceId: string) {
   const clients = await prisma.client.findMany({
@@ -124,6 +125,8 @@ export default async function DashboardPage() {
           {clientCount === 0 ? 'Add your first client to get started.' : `You have ${clientCount} client${clientCount !== 1 ? 's' : ''} managed.`}
         </p>
       </div>
+
+      <PaymentWarning subscription={accessSub} canManageBilling={can.manageBilling(ctx.member.role)} linkToBilling />
 
       <div className="grid grid-cols-3 gap-5 mb-8">
         {[
