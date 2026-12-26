@@ -16,10 +16,11 @@ import { useState } from 'react'
 import Link from 'next/link'
 import { Check } from 'lucide-react'
 import { formatRegionalPrice, type PaidPlan } from '@/lib/billing/regional-prices'
+import { formatPrice } from '@/lib/billing/format-price'
 import { DEFAULT_REGION, isBillingRegion, type BillingRegion } from '@/lib/billing/regions'
 
 export interface MarketingPlan {
-  key:      PaidPlan
+  key:      'FREE' | PaidPlan
   name:     string
   desc:     string
   features: string[]
@@ -38,6 +39,22 @@ export function regionToggleOptions(regions: readonly unknown[]): BillingRegion[
   const out: BillingRegion[] = []
   for (const r of regions) if (isBillingRegion(r) && !out.includes(r)) out.push(r)
   return out
+}
+
+// Receives the already-formatted canonical price string. flex-wrap lets /month
+// drop below the price on a narrow card: Intl prices hold only non-breaking
+// spaces (XOF "55 000 F CFA"), so the old inline spans had no break point and
+// overflowed. A long price (only XOF; "D 7,500" is 7 chars) steps down a size
+// only where the card is narrow (small phones, the 4-column lg row);
+// "$0"/"$49"/"D 2,000" keep text-4xl everywhere.
+function MonthlyPrice({ price }: { price: string }) {
+  const size = price.length > 8 ? 'text-3xl sm:text-4xl lg:text-2xl' : 'text-4xl'
+  return (
+    <div className="mb-6 flex flex-wrap items-baseline">
+      <span className={`${size} font-bold text-navy-800 whitespace-nowrap`}>{price}</span>
+      <span className="text-gray-400 text-sm">/month</span>
+    </div>
+  )
 }
 
 export function PricingRegionToggle({
@@ -69,7 +86,9 @@ export function PricingRegionToggle({
           ))}
         </div>
       )}
-      <div className="grid md:grid-cols-3 gap-6">
+      {/* Four cards (Free + three paid): one column on phones, two at md,
+          four at lg, so the Free card never sits alone on a row. */}
+      <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
         {plans.map((plan) => (
           <div key={plan.name} className={`card p-7 flex flex-col ${plan.popular ? 'ring-2 ring-navy-800 relative' : ''}`}>
             {plan.popular && (
@@ -81,10 +100,10 @@ export function PricingRegionToggle({
               <h3 className="font-bold text-navy-800 text-lg">{plan.name}</h3>
               <p className="text-gray-500 text-xs mt-1">{plan.desc}</p>
             </div>
-            <div className="mb-6">
-              <span className="text-4xl font-bold text-navy-800">{formatRegionalPrice(plan.key, shown)}</span>
-              <span className="text-gray-400 text-sm">/month</span>
-            </div>
+            {/* Free is $0 in every region, exactly as on the Billing page. */}
+            {plan.key === 'FREE'
+              ? <MonthlyPrice price={formatPrice(0, 'USD')} />
+              : <MonthlyPrice price={formatRegionalPrice(plan.key, shown)} />}
             <ul className="space-y-2.5 mb-8 flex-1">
               {plan.features.map((f) => (
                 <li key={f} className="flex items-center gap-2.5 text-sm text-gray-600">

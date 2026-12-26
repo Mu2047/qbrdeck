@@ -263,7 +263,7 @@ describe('Stripe webhook plan mapping', () => {
   })
 
   it('subscription.deleted returns the workspace to FREE without deleting data', () => {
-    const del = webhookSource.match(/async function handleSubscriptionDeleted[\s\S]*?\n\}/)?.[0] ?? ''
+    const del = webhookSource.match(/async function endSubscription[\s\S]*?\n\}/)?.[0] ?? ''
     expect(del).toMatch(/plan:\s+'FREE'/)
     expect(del).not.toMatch(/\.delete(Many)?\(/)
   })

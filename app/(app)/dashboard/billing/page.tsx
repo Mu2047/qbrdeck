@@ -1,6 +1,6 @@
 import { auth } from '@clerk/nextjs/server'
 import { redirect } from 'next/navigation'
-import { PLAN_LIMITS, PLAN_NAMES, formatLimit, type PlanKey } from '@/lib/limits'
+import { PLAN_LIMITS, PLAN_NAMES, formatLimit, shouldResetPeriod, type PlanKey } from '@/lib/limits'
 import { formatPrice } from '@/lib/billing/format-price'
 import { PAID_PLANS, formatRegionalPrice } from '@/lib/billing/regional-prices'
 import { selectableRegions, resolvePageRegion, displayRegionForStoredPrice, regionSelectorLabel } from '@/lib/billing/checkout-region'
@@ -14,6 +14,7 @@ import { getWorkspaceContext } from '@/lib/workspace'
 import { can } from '@/lib/permissions'
 import { Check, Zap } from 'lucide-react'
 import { BillingButton } from './billing-button'
+import { PaymentWarning } from '../payment-warning'
 
 export default async function BillingPage({
   searchParams,
@@ -37,8 +38,6 @@ export default async function BillingPage({
   const workspaceId  = ctx.workspaceId
   const clientCount  = await prisma.client.count({ where: { workspaceId } })
   const memberCount  = await prisma.workspaceMember.count({ where: { workspaceId } })
-  const qbrUsed      = sub?.qbrCount    ?? 0
-  const exportUsed   = sub?.exportCount ?? 0
 
   // Seats are reserved by active members AND still-valid pending invitations —
   // the same definition the invite route enforces. Counting members alone
@@ -73,6 +72,12 @@ export default async function BillingPage({
   })
   const currentPlan = (accessSub ? getEffectivePlan(accessSub) : 'FREE') as PlanKey
   const limits      = PLAN_LIMITS[currentPlan]
+
+  // FREE counters read as 0 once a new calendar month starts (see
+  // app/api/subscription/route.ts); paid ones reset at Stripe renewal.
+  const freeResetDue = !!sub && currentPlan === 'FREE' && shouldResetPeriod(new Date(sub.periodStart))
+  const qbrUsed      = freeResetDue ? 0 : (sub?.qbrCount    ?? 0)
+  const exportUsed   = freeResetDue ? 0 : (sub?.exportCount ?? 0)
   const showRegionSelector = canManageBilling && regions.length > 1 && !hasLivePaidSubscription(guardSub)
 
   // Without the selector the page is always GLOBAL/USD, whatever ?region= says.
@@ -106,6 +111,8 @@ export default async function BillingPage({
           Current plan: <span className="font-medium text-navy-800">{PLAN_NAMES[currentPlan]}</span>
         </p>
       </div>
+
+      <PaymentWarning subscription={accessSub} canManageBilling={canManageBilling} />
 
       {/* ── Usage card — shown for all plans ─────────────────────────────────── */}
       <div className={`card p-5 mb-8 ${currentPlan === 'FREE' ? 'bg-amber-50 border border-amber-200' : 'bg-gray-50 border border-gray-200'}`}>
@@ -169,7 +176,9 @@ export default async function BillingPage({
       )}
 
       {/* ── Plan cards ────────────────────────────────────────────────────────── */}
-      <div className="grid md:grid-cols-4 gap-4">
+      {/* Two columns until xl: beside the fixed 240px sidebar a 4-column row at
+          md/lg leaves ~56–120px per card, too narrow for any price. */}
+      <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-4">
 
         {/* Free */}
         <div className={`card p-6 flex flex-col ${currentPlan === 'FREE' ? 'ring-2 ring-navy-800' : ''}`}>
@@ -177,10 +186,7 @@ export default async function BillingPage({
             <h2 className="font-bold text-navy-800 text-lg">Free</h2>
             {currentPlan === 'FREE' && <span className="badge-gray">Current</span>}
           </div>
-          <div className="mb-5">
-            <span className="text-3xl font-bold text-navy-800">{formatPrice(0, 'USD')}</span>
-            <span className="text-gray-400 text-sm">/month</span>
-          </div>
+          <MonthlyPrice price={formatPrice(0, 'USD')} />
           <ul className="space-y-2 mb-6 flex-1">
             {buildFeatureList('FREE').map(f => (
               <li key={f} className="flex items-center gap-2 text-sm text-gray-600">
@@ -206,10 +212,7 @@ export default async function BillingPage({
                 <h2 className="font-bold text-navy-800 text-lg">{PLAN_NAMES[planKey]}</h2>
                 {isCurrent && <span className="badge-gray">Current</span>}
               </div>
-              <div className="mb-5">
-                <span className="text-3xl font-bold text-navy-800">{formatRegionalPrice(planKey, displayRegion)}</span>
-                <span className="text-gray-400 text-sm">/month</span>
-              </div>
+              <MonthlyPrice price={formatRegionalPrice(planKey, displayRegion)} />
               <ul className="space-y-2 mb-6 flex-1">
                 {buildFeatureList(planKey).map(f => (
                   <li key={f} className="flex items-center gap-2 text-sm text-gray-600">
@@ -254,9 +257,10 @@ export default async function BillingPage({
       )}
 
       <p className="text-gray-400 text-xs mt-4">
-        Cancel anytime. Cancellation takes effect at the end of your current billing period.
-        Payments are generally non-refundable and no prorated credits are provided, except
-        where required by law. See our{' '}
+        Cancel anytime. Upgrades take effect immediately and are prorated for the rest of your
+        billing period, with credit for unused time on your previous plan. Downgrades and
+        cancellations take effect at the end of your current billing period. Other payments are
+        generally non-refundable, except where required by law. See our{' '}
         <a href="/terms" className="underline hover:text-gray-600">Terms of Service</a>.
       </p>
     </div>
@@ -273,6 +277,24 @@ function subscriptionCurrency(priceId: string | null | undefined): BillingCurren
   } catch {
     return null
   }
+}
+
+// ── Plan card price ───────────────────────────────────────────────────────────
+// Display only: receives the already-formatted canonical price string.
+// flex-wrap lets /month drop below the price on a narrow card. Intl prices hold
+// only non-breaking spaces (XOF "55 000 F CFA"), so the old inline spans had no
+// break point and overflowed. A long price (only XOF; "D 7,500" is 7 chars) is
+// a size smaller except in the roomy 2-column lg row; "$49"/"D 2,000" keep
+// text-3xl everywhere.
+
+function MonthlyPrice({ price }: { price: string }) {
+  const size = price.length > 8 ? 'text-2xl lg:text-3xl xl:text-2xl' : 'text-3xl'
+  return (
+    <div className="mb-5 flex flex-wrap items-baseline">
+      <span className={`${size} font-bold text-navy-800 whitespace-nowrap`}>{price}</span>
+      <span className="text-gray-400 text-sm">/month</span>
+    </div>
+  )
 }
 
 // ── Usage row component ───────────────────────────────────────────────────────

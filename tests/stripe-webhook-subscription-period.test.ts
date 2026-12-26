@@ -89,8 +89,8 @@ describe('getSubscriptionPeriod — production incident evt_1U3NsVQZ9Ibszi22IXBD
 })
 
 describe('webhook route — all three period-reading handlers use the shared helper', () => {
-  it('handleCheckoutCompleted derives its period from getSubscriptionPeriod, not sub.current_period_start/end directly', () => {
-    const fn = routeSource.match(/async function handleCheckoutCompleted[\s\S]*?\n}\n/)?.[0] ?? ''
+  it('recordCheckout derives its period from getSubscriptionPeriod, not sub.current_period_start/end directly', () => {
+    const fn = routeSource.match(/async function recordCheckout[\s\S]*?\n}\n/)?.[0] ?? ''
     expect(fn).toMatch(/const period\s*=\s*getSubscriptionPeriod\(sub, priceId\)/)
     expect(fn).toMatch(/stripeCurrentPeriodStart:\s*period\.start/)
     expect(fn).toMatch(/stripeCurrentPeriodEnd:\s*period\.end/)
@@ -102,9 +102,9 @@ describe('webhook route — all three period-reading handlers use the shared hel
 
   it('handleSubscriptionUpdated re-fetches the subscription and writes only through applySubscriptionState', () => {
     const fn = routeSource.match(/async function handleSubscriptionUpdated[\s\S]*?\n}\n/)?.[0] ?? ''
-    expect(fn).toMatch(/const sub\s*=\s*await stripe\.subscriptions\.retrieve\(eventSub\.id\)/)
+    expect(fn).toMatch(/const sub\s*=\s*await stripe\.subscriptions\.retrieve\(eventSub\.id, LOCKED_READ\)/)
     expect(fn).toMatch(/decideAuthority\(storedId, sub\)/)
-    expect(fn).toMatch(/applySubscriptionState\(workspaceId, sub, storedId\)/)
+    expect(fn).toMatch(/applySubscriptionState\(tx, workspaceId, sub, storedId\)/)
     expect(fn).not.toMatch(/prisma\.subscription\.update/)
   })
 
@@ -146,14 +146,5 @@ describe('webhook route — all three period-reading handlers use the shared hel
   })
 })
 
-describe('webhook route — FAILED StripeEvent idempotency (unchanged by this fix)', () => {
-  it('only short-circuits on PROCESSED or PROCESSING; a FAILED event falls through and is retried', () => {
-    expect(routeSource).toMatch(/if \(existingEvent\.status === 'PROCESSED'\) return NextResponse\.json\(\{ received: true, idempotent: true \}\)/)
-    expect(routeSource).toMatch(/if \(existingEvent\.status === 'PROCESSING'\) return NextResponse\.json\(\{ received: true, processing: true \}\)/)
-    expect(routeSource).not.toMatch(/existingEvent\.status === 'FAILED'/)
-  })
-
-  it('the upsert after those guards always moves the event back to PROCESSING and increments retryCount on any re-delivery', () => {
-    expect(routeSource).toMatch(/update:\s*\{\s*status:\s*'PROCESSING',\s*retryCount:\s*\{\s*increment:\s*existingEvent \? 1 : 0\s*\},/)
-  })
-})
+// Event claiming, retries and recovery are covered by executable tests in
+// tests/webhook-event-claims.test.ts.

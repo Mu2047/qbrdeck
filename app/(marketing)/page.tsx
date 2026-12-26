@@ -14,8 +14,18 @@ const FEATURES = [
 ]
 
 // Amounts come from the canonical pricing config (formatRegionalPrice, inside
-// PricingRegionToggle) so this page and the billing page cannot drift.
+// PricingRegionToggle) so this page and the billing page cannot drift. Free is
+// $0 in every region; its bullets mirror the Billing page's FREE list, built
+// from PLAN_LIMITS.FREE.
 const PLANS: MarketingPlan[] = [
+  {
+    key: 'FREE',
+    name: 'Free',
+    desc: 'Try QBR Deck with your first clients',
+    features: ['2 clients', '3 QBRs per month', '3 exports per month', 'Browser preview', 'QBR Deck platform branding', 'Single user'],
+    cta: 'Get started free',
+    popular: false,
+  },
   {
     key: 'SOLO',
     name: 'Solo',
@@ -176,9 +186,11 @@ export default function LandingPage() {
             <h2 className="text-3xl font-bold text-navy-800 mb-4">Simple, transparent pricing</h2>
             <p className="text-gray-500">Start free. Upgrade when you're ready. Cancel anytime.</p>
             <p className="text-gray-400 text-xs mt-3">
-              Cancellation takes effect at the end of your current billing period. Payments are
-              generally non-refundable and no prorated credits are provided, except where required
-              by law. See our <Link href="/terms" className="underline hover:text-gray-600">Terms</Link>.
+              Upgrades take effect immediately and are prorated for the rest of your billing period,
+              with credit for unused time on your previous plan. Downgrades and cancellations take
+              effect at the end of your current billing period. Other payments are generally
+              non-refundable, except where required by law.
+              See our <Link href="/terms" className="underline hover:text-gray-600">Terms</Link>.
             </p>
           </div>
           {/* Regions come from server config only; with no workspace context

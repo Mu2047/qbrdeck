@@ -50,7 +50,7 @@ export function isGracePeriodExpired(sub: SubscriptionAccess): boolean {
 
 /**
  * Returns true if the workspace has active paid plan access.
- * Covers active, trialing, and past_due within grace period.
+ * Covers active, trialing, and past_due or unpaid within grace period.
  */
 export function hasPaidAccess(sub: SubscriptionAccess): boolean {
   const stripeStatus = sub.stripeStatus ?? sub.status
@@ -61,10 +61,11 @@ export function hasPaidAccess(sub: SubscriptionAccess): boolean {
       return true
 
     case 'past_due':
-      // Paid access continues during grace period only
+    case 'unpaid':
+      // Paid access continues during grace period only. Stripe can give up
+      // retrying (unpaid) before the deadline the customer was promised.
       return isInPaymentGracePeriod(sub)
 
-    case 'unpaid':
     case 'canceled':
     case 'incomplete':
     case 'incomplete_expired':
@@ -114,19 +115,27 @@ export function shouldShowPaymentWarning(sub: SubscriptionAccess): boolean {
 }
 
 /**
+ * The exact end of the grace period, for the warning and the email. Always
+ * UTC: the server doesn't know the reader's time zone.
+ */
+export function formatGraceDeadline(graceEndsAt: Date): string {
+  const date = graceEndsAt.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' })
+  const time = graceEndsAt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
+  return `${date} at ${time} UTC`
+}
+
+/**
  * Returns a human-readable payment warning message.
  * Returns null if no warning needed.
  */
 export function getPaymentWarningMessage(sub: SubscriptionAccess): string | null {
   const stripeStatus = sub.stripeStatus ?? sub.status
 
+  if (shouldShowPaymentWarning(sub) && isInPaymentGracePeriod(sub) && sub.graceEndsAt) {
+    return `Your payment failed. Please update your payment method by ${formatGraceDeadline(sub.graceEndsAt)} to keep your plan.`
+  }
+
   if (stripeStatus === 'past_due') {
-    if (isInPaymentGracePeriod(sub) && sub.graceEndsAt) {
-      const daysLeft = Math.ceil(
-        (sub.graceEndsAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24)
-      )
-      return `Your payment failed. Please update your payment method within ${daysLeft} day${daysLeft !== 1 ? 's' : ''} to keep your plan.`
-    }
     return 'Your payment failed and your grace period has expired. Please update your payment method to restore access.'
   }
 
@@ -157,7 +166,10 @@ export function describeAccess(sub: SubscriptionAccess): string {
       return isInPaymentGracePeriod(sub)
         ? `Past due — grace period active until ${sub.graceEndsAt?.toISOString()}`
         : 'Past due — grace period expired, downgraded to Free'
-    case 'unpaid':             return 'Unpaid — Free behavior'
+    case 'unpaid':
+      return isInPaymentGracePeriod(sub)
+        ? `Unpaid — grace period active until ${sub.graceEndsAt?.toISOString()}`
+        : 'Unpaid — Free behavior'
     case 'canceled':           return 'Canceled — Free behavior'
     case 'incomplete':         return 'Incomplete — no paid access'
     case 'incomplete_expired': return 'Incomplete expired — no paid access'

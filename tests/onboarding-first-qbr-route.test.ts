@@ -100,8 +100,8 @@ describe('onboarding qbr route — fresh-path state guard is exact, never "furth
 })
 
 describe('onboarding qbr route — effective quota after period reset is never stale', () => {
-  it('resets qbrCount/exportCount/periodStart when shouldResetPeriod is true, then sets effectiveQbrCount to 0', () => {
-    expect(routeSource).toMatch(/if \(sub && shouldResetPeriod\(new Date\(sub\.periodStart\)\)\) \{/)
+  it('resets qbrCount/exportCount/periodStart for FREE when shouldResetPeriod is true, then sets effectiveQbrCount to 0', () => {
+    expect(routeSource).toMatch(/if \(sub && plan === 'FREE' && shouldResetPeriod\(new Date\(sub\.periodStart\)\)\) \{/)
     expect(routeSource).toMatch(/data: \{ qbrCount: 0, exportCount: 0, periodStart: new Date\(\) \},/)
     expect(routeSource).toMatch(/effectiveQbrCount = 0/)
   })

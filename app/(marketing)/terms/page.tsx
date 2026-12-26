@@ -83,6 +83,12 @@ export default function TermsOfServicePage() {
           billing period until canceled. Payment processing is handled by Stripe. QBR Deck
           does not store your full card number.
         </p>
+        <p>
+          If you upgrade to a higher plan, the upgrade takes effect immediately. You are
+          charged a prorated amount for the remainder of your current billing period, with
+          credit applied for unused time on your previous plan. If you downgrade to a lower
+          plan, the downgrade takes effect at the end of your current billing period.
+        </p>
       </LegalSection>
 
       <LegalSection heading="10. Cancellation">
@@ -95,9 +101,9 @@ export default function TermsOfServicePage() {
 
       <LegalSection heading="11. Refunds">
         <p>
-          Payments are generally non-refundable and we do not provide prorated refunds or
-          credits for partially used billing periods, except where required by applicable
-          law.
+          Apart from the upgrade credit described in Section 9, payments are generally
+          non-refundable and we do not provide refunds or credits for partially used billing
+          periods, except where required by applicable law.
         </p>
       </LegalSection>
 

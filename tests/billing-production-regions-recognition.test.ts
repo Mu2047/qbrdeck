@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { eventStore } from './helpers/stripe-event-store'
 
 // EXECUTABLE: an EXISTING GMD / XOF subscriber keeps working in Production
 // while NEW checkout for its region is switched off (BILLING_PRODUCTION_REGIONS
@@ -14,9 +15,6 @@ const mocks = vi.hoisted(() => ({
   subscriptionsRetrieve:  vi.fn(),
   subscriptionsList:      vi.fn(),
   customersRetrieve:      vi.fn(),
-  stripeEventFindUnique:  vi.fn(),
-  stripeEventUpsert:      vi.fn(),
-  stripeEventUpdate:      vi.fn(),
   subscriptionFindUnique: vi.fn(),
   subscriptionUpdate:     vi.fn(),
   subscriptionUpsert:     vi.fn(),
@@ -36,9 +34,10 @@ vi.mock('@/lib/stripe', () => ({
     customers:     { retrieve: mocks.customersRetrieve },
   },
 }))
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
-    stripeEvent:  { findUnique: mocks.stripeEventFindUnique, upsert: mocks.stripeEventUpsert, update: mocks.stripeEventUpdate },
+vi.mock('@/lib/prisma', async () => {
+  const { eventStore } = await import('./helpers/stripe-event-store')
+  const prisma: any = {
+    stripeEvent:  eventStore.table,
     subscription: {
       findUnique: mocks.subscriptionFindUnique,
       update:     mocks.subscriptionUpdate,
@@ -47,8 +46,10 @@ vi.mock('@/lib/prisma', () => ({
       create:     mocks.subscriptionCreate,
     },
     workspace:    { findUnique: mocks.workspaceFindUnique },
-  },
-}))
+  }
+  prisma.$transaction = eventStore.transactionFor(prisma)
+  return { prisma }
+})
 vi.mock('resend', () => ({
   Resend: class { emails = { send: mocks.resendSend } },
 }))
@@ -177,12 +178,12 @@ function access() {
   return { plan: r.plan, status: r.status, stripeStatus: r.stripeStatus, pastDueAt: r.pastDueAt, graceEndsAt: r.graceEndsAt, cancelAtPeriodEnd: false }
 }
 
-const lastEventStatus = () => mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.status
+const lastEventStatus = () => eventStore.lastStatus()
 
 describe.each(DISABLED_SETTINGS)('webhooks while regional checkout is off (%s)', (_label, extra) => {
   beforeEach(() => {
     stripeState = new Map()
-    mocks.stripeEventFindUnique.mockResolvedValue(null)
+    eventStore.clear()
     mocks.subscriptionFindUnique.mockImplementation(async ({ where }: any) => {
       if (where.stripeCustomerId) return stored ? { workspaceId: stored.workspaceId } : { workspaceId: 'ws_1' }
       return stored ? { ...stored } : null

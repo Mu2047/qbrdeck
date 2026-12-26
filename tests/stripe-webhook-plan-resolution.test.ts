@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { eventStore } from './helpers/stripe-event-store'
+
+// Stripe reads under the workspace lock must give up quickly.
+const LOCKED_READ = { timeout: 3_000, maxNetworkRetries: 0 }
 
 // EXECUTABLE tests for the Stripe webhook's plan resolution and subscription
 // authority. The Stripe client (signature verification, subscription/customer
@@ -13,9 +17,6 @@ const mocks = vi.hoisted(() => ({
   subscriptionsRetrieve:  vi.fn(),
   subscriptionsList:      vi.fn(),
   customersRetrieve:      vi.fn(),
-  stripeEventFindUnique:  vi.fn(),
-  stripeEventUpsert:      vi.fn(),
-  stripeEventUpdate:      vi.fn(),
   subscriptionFindUnique: vi.fn(),
   subscriptionUpdate:     vi.fn(),
   subscriptionUpsert:     vi.fn(),
@@ -32,9 +33,10 @@ vi.mock('@/lib/stripe', () => ({
     customers:     { retrieve: mocks.customersRetrieve },
   },
 }))
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
-    stripeEvent:  { findUnique: mocks.stripeEventFindUnique, upsert: mocks.stripeEventUpsert, update: mocks.stripeEventUpdate },
+vi.mock('@/lib/prisma', async () => {
+  const { eventStore } = await import('./helpers/stripe-event-store')
+  const prisma: any = {
+    stripeEvent:  eventStore.table,
     subscription: {
       findUnique: mocks.subscriptionFindUnique,
       update:     mocks.subscriptionUpdate,
@@ -43,8 +45,10 @@ vi.mock('@/lib/prisma', () => ({
       create:     mocks.subscriptionCreate,
     },
     workspace:    { findUnique: mocks.workspaceFindUnique },
-  },
-}))
+  }
+  prisma.$transaction = eventStore.transactionFor(prisma)
+  return { prisma }
+})
 vi.mock('resend', () => ({
   Resend: class { emails = { send: mocks.resendSend } },
 }))
@@ -108,7 +112,7 @@ function deliver(event: { id: string; type: string; object: any }) {
 }
 
 function lastEventStatus() {
-  return mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.status
+  return eventStore.lastStatus()
 }
 
 function writes() {
@@ -133,7 +137,7 @@ beforeEach(() => {
   stripeState = new Map()
   stored = storedRow()
 
-  mocks.stripeEventFindUnique.mockResolvedValue(null)
+  eventStore.clear()
   mocks.subscriptionFindUnique.mockImplementation(async ({ where }: any) => {
     if (where.stripeCustomerId) return stored ? { workspaceId: stored.workspaceId } : { workspaceId: 'ws_1' }
     return stored ? { ...stored } : null
@@ -206,7 +210,7 @@ describe('unknown Price ID fails closed — no FREE downgrade', () => {
     const res = await deliver({ id: 'evt_unknown', type: 'customer.subscription.updated', object: subscription('price_not_configured') })
     expect(res.status).toBe(500)
     expect(lastEventStatus()).toBe('FAILED')
-    expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/Unrecognized Stripe Price ID/)
+    expect(eventStore.lastError()).toMatch(/Unrecognized Stripe Price ID/)
     expect(mocks.subscriptionUpdateMany).not.toHaveBeenCalled()
     expect(mocks.subscriptionUpdate).not.toHaveBeenCalled()
     expect(mocks.subscriptionUpsert).not.toHaveBeenCalled()
@@ -245,7 +249,7 @@ describe('unknown Price ID fails closed — no FREE downgrade', () => {
   })
 
   it('a FAILED event is retried and succeeds once the Price is configured', async () => {
-    mocks.stripeEventFindUnique.mockResolvedValue({ status: 'FAILED' })
+    eventStore.seed('evt_retry', 'FAILED')
     const res = await deliver({ id: 'evt_retry', type: 'customer.subscription.updated', object: subscription('price_live_solo') })
     expect(res.status).toBe(200)
     expect(writes()[0].data.plan).toBe('SOLO')
@@ -275,17 +279,17 @@ describe('lifecycle paths unchanged', () => {
   })
 
   it('an already-PROCESSED event is acknowledged idempotently without re-processing', async () => {
-    mocks.stripeEventFindUnique.mockResolvedValue({ status: 'PROCESSED' })
+    eventStore.seed('evt_dup', 'PROCESSED')
     const res = await deliver({ id: 'evt_dup', type: 'customer.subscription.updated', object: subscription('price_live_solo') })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ received: true, idempotent: true })
     expect(mocks.subscriptionUpdateMany).not.toHaveBeenCalled()
   })
 
-  it('an in-flight PROCESSING event is not processed twice', async () => {
-    mocks.stripeEventFindUnique.mockResolvedValue({ status: 'PROCESSING' })
+  it('an in-flight PROCESSING event is not processed twice, and Stripe is told to retry', async () => {
+    eventStore.seed('evt_busy', 'PROCESSING')
     const res = await deliver({ id: 'evt_busy', type: 'customer.subscription.updated', object: subscription('price_live_solo') })
-    expect(await res.json()).toEqual({ received: true, processing: true })
+    expect(res.status).toBe(503)
     expect(mocks.subscriptionUpdateMany).not.toHaveBeenCalled()
   })
 })
@@ -307,7 +311,7 @@ describe('stale / out-of-order subscription events — subscription authority', 
   it('B. deleting the current subscription with no replacement → FREE, guarded on the current id', async () => {
     const res = await deliver({ id: 'evt_del_cur', type: 'customer.subscription.deleted', object: subscription('price_live_solo', 'canceled') })
     expect(res.status).toBe(200)
-    expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', limit: 100 })
+    expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', limit: 100 }, LOCKED_READ)
     expect(writes()).toHaveLength(1)
     expect(writes()[0].where).toEqual({ workspaceId: 'ws_1', stripeSubscriptionId: 'sub_1' })
     expect(writes()[0].data).toMatchObject({ plan: 'FREE', status: 'canceled', stripeStatus: 'canceled', stripeSubscriptionId: null })
@@ -320,7 +324,6 @@ describe('stale / out-of-order subscription events — subscription authority', 
     await deliver({ id: 'evt_del_1', type: 'customer.subscription.deleted', object: del })
     expect(stored).toMatchObject({ plan: 'FREE', stripeSubscriptionId: null })
 
-    mocks.stripeEventFindUnique.mockResolvedValueOnce({ status: 'PROCESSED' })
     const same = await deliver({ id: 'evt_del_1', type: 'customer.subscription.deleted', object: del })
     expect(await same.json()).toEqual({ received: true, idempotent: true })
 
@@ -338,7 +341,7 @@ describe('stale / out-of-order subscription events — subscription authority', 
       object: subscription('price_live_solo', 'active', { cancel_at_period_end: true }),
     })
     expect(res.status).toBe(200)
-    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_1')
+    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_1', LOCKED_READ)
     expect(writes()[0].data).toMatchObject({ plan: 'GROWTH', cancelAtPeriodEnd: false })
   })
 
@@ -350,8 +353,8 @@ describe('stale / out-of-order subscription events — subscription authority', 
     const res = await deliver({ id: 'evt_old_upd', type: 'customer.subscription.updated', object: stripeState.get(SUB_OLD) })
     expect(res.status).toBe(200)
     expect(lastEventStatus()).toBe('PROCESSED')
-    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith(SUB_OLD)
-    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith(SUB_NEW)
+    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith(SUB_OLD, LOCKED_READ)
+    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith(SUB_NEW, LOCKED_READ)
     expectNoSubscriptionWrite()
     expect(stored).toMatchObject({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH' })
   })
@@ -447,7 +450,7 @@ describe('stale / out-of-order subscription events — subscription authority', 
     })
     expect(res.status).toBe(500)
     expect(lastEventStatus()).toBe('FAILED')
-    expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/ambiguous/)
+    expect(eventStore.lastError()).toMatch(/ambiguous/)
     expectNoSubscriptionWrite()
     expect(stored).toMatchObject({ stripeSubscriptionId: SUB_OLD, plan: 'GROWTH' })
   })
@@ -465,7 +468,7 @@ describe('stale / out-of-order subscription events — subscription authority', 
 
     const res = await deliver({ id: 'evt_adopt_missing', type: 'customer.subscription.updated', object: stripeState.get(SUB_NEW) })
     expect(res.status).toBe(200)
-    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_gone')
+    expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_gone', LOCKED_READ)
     expect(writes()[0].where).toEqual({ workspaceId: 'ws_1', stripeSubscriptionId: 'sub_gone' })
     expect(stored).toMatchObject({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH', qbrCount: 0 })
   })
@@ -490,23 +493,21 @@ describe('stale / out-of-order subscription events — subscription authority', 
     const res = await deliver({ id: 'evt_lost_race', type: 'customer.subscription.updated', object: subscription('price_live_solo') })
     expect(res.status).toBe(500)
     expect(lastEventStatus()).toBe('FAILED')
-    expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/stale write/)
+    expect(eventStore.lastError()).toMatch(/stale write/)
   })
 
-  it('L. strictly newer live subscription → adopted with usage reset exactly once', async () => {
+  it('L. a strictly newer live subscription does NOT replace a live stored one: duplicate, no write, usage kept', async () => {
     stored = storedRow({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH', qbrCount: 4, exportCount: 2 })
     stripeState.set(SUB_NEW,      subscription('price_live_growth', 'active', { id: SUB_NEW, created: 2000 }))
     stripeState.set('sub_newer', subscription('price_live_agency', 'active', { id: 'sub_newer', created: 3000 }))
 
-    await deliver({ id: 'evt_newer_1', type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
-    expect(writes()[0].data).toMatchObject({ plan: 'AGENCY', stripeSubscriptionId: 'sub_newer', qbrCount: 0, exportCount: 0 })
-
-    stored = { ...stored!, qbrCount: 1 }
-    await deliver({ id: 'evt_newer_2', type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
-    expect(writes()).toHaveLength(2)
-    expect(writes()[1].data).not.toHaveProperty('qbrCount')
-    expect(writes()[1].data).not.toHaveProperty('exportCount')
-    expect(stored).toMatchObject({ stripeSubscriptionId: 'sub_newer', qbrCount: 1 })
+    for (const id of ['evt_newer_1', 'evt_newer_2']) {
+      const res = await deliver({ id, type: 'customer.subscription.updated', object: stripeState.get('sub_newer') })
+      expect(res.status).toBe(200)
+      expect(lastEventStatus()).toBe('PROCESSED')
+    }
+    expectNoSubscriptionWrite()
+    expect(stored).toMatchObject({ stripeSubscriptionId: SUB_NEW, plan: 'GROWTH', qbrCount: 4, exportCount: 2 })
   })
 
   it('M. retried checkout for the already-current subscription → no usage reset', async () => {
@@ -573,7 +574,7 @@ describe('invoice webhooks — Stripe API-version compatibility', () => {
 
       expect(res.status).toBe(200)
       expect(lastEventStatus()).toBe('PROCESSED')
-      expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_1')
+      expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_1', LOCKED_READ)
       expect(writes()).toHaveLength(1)
       expect(writes()[0].where).toEqual({ workspaceId: 'ws_1', stripeSubscriptionId: 'sub_1' })
       expect(writes()[0].data).not.toHaveProperty('plan')
@@ -649,7 +650,6 @@ describe('invoice webhooks — Stripe API-version compatibility', () => {
         expectNoInvoiceEffects()
 
         stripeState.set('sub_1', subscription('price_live_solo', type === 'invoice.paid' ? 'active' : 'past_due'))
-        mocks.stripeEventFindUnique.mockResolvedValue({ status: 'FAILED' })
         const retry = await deliver({ id: `evt_retry_${type}`, type, object: invoice(shape, 'sub_1') })
         expect(retry.status).toBe(200)
         expect(lastEventStatus()).toBe('PROCESSED')
@@ -657,21 +657,16 @@ describe('invoice webhooks — Stripe API-version compatibility', () => {
       },
     )
 
-    it.each(['PROCESSED', 'PROCESSING'])('I. a duplicate %s event id is not processed again', async (status) => {
+    it.each([['PROCESSED', 200], ['PROCESSING', 503]])('I. a duplicate %s event id is not processed again (%i)', async (status, code) => {
       stripeState.set('sub_1', subscription('price_live_solo', 'past_due'))
-      mocks.stripeEventFindUnique.mockResolvedValue({ status })
+      eventStore.seed('evt_dup_pf', status)
       const res = await deliver({ id: 'evt_dup_pf', type: 'invoice.payment_failed', object: invoice(shape, 'sub_1') })
-      expect(res.status).toBe(200)
+      expect(res.status).toBe(code)
       expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled()
       expectNoInvoiceEffects()
     })
 
     it('J. a redelivered payment_failed event sends no second email; a later failed attempt keeps the original grace window', async () => {
-      // Stateful StripeEvent table so redelivery hits the real idempotency guard.
-      const events = new Map<string, { status: string }>()
-      mocks.stripeEventFindUnique.mockImplementation(async ({ where }: any) => events.get(where.stripeEventId) ?? null)
-      mocks.stripeEventUpsert.mockImplementation(async ({ where }: any) => { events.set(where.stripeEventId, { status: 'PROCESSING' }) })
-      mocks.stripeEventUpdate.mockImplementation(async ({ where, data }: any) => { events.set(where.stripeEventId, { status: data.status }) })
       stripeState.set('sub_1', subscription('price_live_solo', 'past_due'))
 
       await deliver({ id: 'evt_pf_once', type: 'invoice.payment_failed', object: invoice(shape, 'sub_1') })
@@ -710,7 +705,7 @@ describe('invoice webhooks — Stripe API-version compatibility', () => {
 
         expect(res.status).toBe(500)
         expect(lastEventStatus()).toBe('FAILED')
-        expect(mocks.stripeEventUpdate.mock.calls.at(-1)?.[0].data.errorMessage).toMatch(/invoice in_1/)
+        expect(eventStore.lastError()).toMatch(/invoice in_1/)
         expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled()
         expect(mocks.customersRetrieve).not.toHaveBeenCalled()
         expectNoInvoiceEffects()
@@ -730,16 +725,17 @@ describe('invoice webhooks — Stripe API-version compatibility', () => {
     )
   })
 
-  it('regression: the current-shape failure path no longer drops paid access without grace', async () => {
+  it('regression: subscription.updated (past_due) arriving first never drops paid access', async () => {
     // Stripe sends subscription.updated (past_due) and invoice.payment_failed
-    // for one failed renewal. Before the fix only the first took effect,
-    // leaving past_due with no grace window → no paid access.
+    // for one failed renewal, in either order. The first one starts the grace
+    // period; the second keeps its deadline and sends the email.
     stripeState.set('sub_1', subscription('price_live_solo', 'past_due'))
     await deliver({ id: 'evt_su_pd', type: 'customer.subscription.updated', object: stripeState.get('sub_1') })
-    expect(hasPaidAccess(storedAccess())).toBe(false)
+    expect(hasPaidAccess(storedAccess())).toBe(true)
+    const { graceEndsAt } = stored!
 
     await deliver({ id: 'evt_pf_pd', type: 'invoice.payment_failed', object: invoice('current', 'sub_1') })
-    expect(stored).toMatchObject({ stripeStatus: 'past_due', plan: 'SOLO' })
+    expect(stored).toMatchObject({ stripeStatus: 'past_due', plan: 'SOLO', graceEndsAt })
     expect(hasPaidAccess(storedAccess())).toBe(true)
     expect(mocks.resendSend).toHaveBeenCalledTimes(1)
   })

@@ -86,46 +86,19 @@ describe('saved-QBR route — PATCH: security and lookup semantics unchanged', (
 
   it('a missing/cross-workspace/deleted QBR still returns 404 Not found, before body parsing', () => {
     const notFoundIdx = patchBody.indexOf("if (!qbr) return NextResponse.json({ error: 'Not found' }, { status: 404 })")
-    const bodyParseIdx = patchBody.indexOf('await req.json()')
+    const bodyParseIdx = patchBody.indexOf('await readSlidesInput(req)')
     expect(notFoundIdx).toBeGreaterThan(-1)
     expect(bodyParseIdx).toBeGreaterThan(-1)
     expect(notFoundIdx).toBeLessThan(bodyParseIdx)
   })
 })
 
-describe('saved-QBR route — PATCH: malformed JSON never reaches the generic 500', () => {
-  it('req.json() is wrapped in try/catch, returning 400 Invalid request body on parse failure', () => {
-    expect(patchBody).toMatch(/let body: unknown\s*try \{\s*body = await req\.json\(\)\s*\} catch \{\s*return NextResponse\.json\(\{ error: 'Invalid request body' \}, \{ status: 400 \}\)\s*\}/)
-  })
-})
-
-describe('saved-QBR route — PATCH: minimal structural slides validation', () => {
-  it('declares a local patchSchema requiring slides to be an array of object records', () => {
-    expect(routeSource).toMatch(/const patchSchema = z\.object\(\{\s*slides: z\.array\(z\.record\(z\.string\(\), z\.unknown\(\)\)\),\s*\}\)/)
-  })
-
-  it('the schema is not .strict() and does not require a non-empty array — historical slide shapes stay accepted', () => {
-    const schemaMatch = routeSource.match(/const patchSchema = z\.object\(\{[\s\S]*?\}\)/)
-    const schemaBody = schemaMatch?.[0] ?? ''
-    expect(schemaBody).not.toMatch(/\.strict\(\)/)
-    expect(schemaBody).not.toMatch(/\.min\(/)
-  })
-
-  it('never mirrors the full QBRSlide field shape (title/type/content/metrics/priorities/recommendations)', () => {
-    const schemaMatch = routeSource.match(/const patchSchema = z\.object\(\{[\s\S]*?\}\)/)
-    const schemaBody = schemaMatch?.[0] ?? ''
-    for (const field of ['title:', 'type:', 'content:', 'metrics:', 'priorities:', 'recommendations:']) {
-      expect(schemaBody).not.toContain(field)
-    }
-  })
-
-  it('PATCH uses patchSchema.safeParse(body), and a failed parse returns 400 Invalid request body', () => {
-    expect(patchBody).toMatch(/const parsed = patchSchema\.safeParse\(body\)/)
-    expect(patchBody).toMatch(/if \(!parsed\.success\) \{\s*return NextResponse\.json\(\{ error: 'Invalid request body' \}, \{ status: 400 \}\)\s*\}/)
-  })
-
-  it('valid parsed slides are destructured from parsed.data and passed into prisma.qBR.update', () => {
-    expect(patchBody).toMatch(/const \{ slides \} = parsed\.data/)
+describe('saved-QBR route — PATCH: validated slides', () => {
+  // The validation itself is covered by executable tests in
+  // tests/qbr-slides-input.test.ts.
+  it('rejects with the validator\'s status, and saves only validated slides', () => {
+    expect(patchBody).toMatch(/if \(!input\.ok\) return NextResponse\.json\(\{ error: input\.error \}, \{ status: input\.status \}\)/)
+    expect(patchBody).toMatch(/const \{ slides \} = input/)
     expect(patchBody).toMatch(/const updated = await prisma\.qBR\.update\(\{\s*where:\s*\{ id: params\.qbrId \},\s*data:\s*\{ slides: slides as any \},/)
   })
 })

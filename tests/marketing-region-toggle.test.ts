@@ -78,7 +78,7 @@ describe('PricingRegionToggle (SOURCE-CONTRACT)', () => {
     expect(code).toContain('const options = regionToggleOptions(regions)')
     expect(code).toMatch(/\{options\.length > 1 && \(/)
     // The only buttons are inside that guarded selector.
-    const selector = code.slice(code.indexOf('{options.length > 1 && ('), code.indexOf('<div className="grid md:grid-cols-3 gap-6">'))
+    const selector = code.slice(code.indexOf('{options.length > 1 && ('), code.indexOf('<div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">'))
     expect(code.match(/<button\b/g)).toHaveLength(1)
     expect(selector).toContain('<button')
   })
